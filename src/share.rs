@@ -173,32 +173,47 @@ pub fn pack_files(files: &[EmbeddedFile]) -> String {
     URL_SAFE_NO_PAD.encode(enc.finish().unwrap_or_default())
 }
 
+/// Upper bounds for unpacking untrusted `#emb=` payloads (guards against gzip bombs).
+pub const MAX_EMBED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_EMBED_FILES: usize = 64;
+
 pub fn unpack_files(s: &str) -> Result<Vec<EmbeddedFile>, String> {
     let gz = URL_SAFE_NO_PAD
         .decode(s.trim().trim_end_matches('='))
         .map_err(|e| format!("embedded data is not valid base64: {e}"))?;
     let mut raw = Vec::new();
     flate2::read::GzDecoder::new(gz.as_slice())
+        .take(MAX_EMBED_BYTES as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("embedded data is not valid gzip: {e}"))?;
+    if raw.len() > MAX_EMBED_BYTES {
+        return Err(format!(
+            "embedded data exceeds {} MB limit",
+            MAX_EMBED_BYTES / (1024 * 1024)
+        ));
+    }
     let mut out = Vec::new();
-    let mut i = 0;
+    let mut i = 0usize;
     let take = |i: &mut usize| -> Result<Vec<u8>, String> {
+        let end4 = i.checked_add(4).ok_or("embedded data truncated")?;
         let n = raw
-            .get(*i..*i + 4)
+            .get(*i..end4)
             .ok_or("embedded data truncated")?
             .try_into()
             .map(u32::from_le_bytes)
             .map_err(|_| "embedded data truncated")? as usize;
-        *i += 4;
-        let v = raw
-            .get(*i..*i + n)
-            .ok_or("embedded data truncated")?
-            .to_vec();
-        *i += n;
+        *i = end4;
+        let end = i.checked_add(n).ok_or("embedded data truncated")?;
+        let v = raw.get(*i..end).ok_or("embedded data truncated")?.to_vec();
+        *i = end;
         Ok(v)
     };
     while i < raw.len() {
+        if out.len() >= MAX_EMBED_FILES {
+            return Err(format!(
+                "embedded data exceeds {MAX_EMBED_FILES} files limit"
+            ));
+        }
         let name = String::from_utf8_lossy(&take(&mut i)?).into_owned();
         let firmware = String::from_utf8_lossy(&take(&mut i)?).into_owned();
         let bytes = take(&mut i)?;
@@ -209,6 +224,32 @@ pub fn unpack_files(s: &str) -> Result<Vec<EmbeddedFile>, String> {
         });
     }
     Ok(out)
+}
+
+/// True for HTTPS URLs safe to fetch automatically from a shared link (rejects non-HTTP
+/// schemes and localhost/loopback addresses).
+pub fn is_safe_share_url(url: &str) -> bool {
+    let u = url.trim();
+    let Some(rest) = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("HTTPS://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let h = host.to_ascii_lowercase();
+    !h.is_empty()
+        && h != "localhost"
+        && !h.ends_with(".localhost")
+        && h != "127.0.0.1"
+        && h != "::1"
+        && h != "0.0.0.0"
 }
 
 /// Name for a file fetched from a URL: the last path segment, without query.
@@ -361,5 +402,24 @@ mod tests {
         let all = [E::A, E::B(2)];
         assert_eq!(from_name(&all, &name(&E::B(2))), Some(E::B(2)));
         assert_eq!(from_name(&all, "C"), None);
+    }
+
+    #[test]
+    fn share_url_safety_and_bomb_limit() {
+        assert!(is_safe_share_url(
+            "https://raw.githubusercontent.com/u/r/main/a.csv"
+        ));
+        assert!(!is_safe_share_url("http://example.com/a.csv"));
+        assert!(!is_safe_share_url("https://localhost/a.csv"));
+        assert!(!is_safe_share_url("https://127.0.0.1:8080/a.csv"));
+        assert!(!is_safe_share_url("file:///etc/passwd"));
+        // Gzip bomb exceeding MAX_EMBED_BYTES is rejected cleanly.
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..34 {
+            enc.write_all(&chunk).unwrap();
+        }
+        let bomb = URL_SAFE_NO_PAD.encode(enc.finish().unwrap());
+        assert!(unpack_files(&bomb).is_err());
     }
 }

@@ -79,21 +79,25 @@ pub struct Obs {
 
 /// Project (unix s, lat, lon, error radius) points about their mean position, sorted by time.
 pub fn observations(pts: &[(i64, f64, f64, Option<f32>)]) -> (Proj, Vec<Obs>) {
-    let n = pts.len().max(1) as f64;
-    let lat0 = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let valid: Vec<_> = pts
+        .iter()
+        .copied()
+        .filter(|p| p.1.is_finite() && p.2.is_finite() && p.1.abs() <= 90.0 && p.2.abs() <= 180.0)
+        .collect();
+    let n = valid.len().max(1) as f64;
+    let lat0 = valid.iter().map(|p| p.1).sum::<f64>() / n;
     // circular mean of longitude (dateline-safe)
-    let (s, c) = pts.iter().fold((0.0, 0.0), |a, p| {
+    let (s, c) = valid.iter().fold((0.0, 0.0), |a, p| {
         (a.0 + p.2.to_radians().sin(), a.1 + p.2.to_radians().cos())
     });
-    let lon0 = if pts.is_empty() {
+    let lon0 = if valid.is_empty() {
         0.0
     } else {
         s.atan2(c).to_degrees()
     };
     let proj = Proj::new(lat0, lon0);
-    let mut obs: Vec<Obs> = pts
-        .iter()
-        .filter(|p| p.1.is_finite() && p.2.is_finite())
+    let mut obs: Vec<Obs> = valid
+        .into_iter()
         .map(|p| {
             let (x, y) = proj.fwd(p.1, p.2);
             Obs {
@@ -315,21 +319,22 @@ fn transition(model: Model, sigma: f64, tau_p: f64, tau_v: f64, dt: f64) -> (M2,
         Model::Iid => ([[0.0, 0.0], [0.0, 0.0]], [[sigma, 0.0], [0.0, 0.0]]),
         Model::Ou => {
             let f = (-dt / tau_p).exp();
-            (
-                [[f, 0.0], [0.0, 0.0]],
-                [[sigma * (1.0 - f * f), 0.0], [0.0, 0.0]],
-            )
+            let omf2 = -(-2.0 * dt / tau_p).exp_m1();
+            ([[f, 0.0], [0.0, 0.0]], [[sigma * omf2, 0.0], [0.0, 0.0]])
         }
         Model::Ouf => {
-            let tv = if (tau_p - tau_v).abs() < 1e-4 * tau_p {
-                tau_v * (1.0 - 1e-4)
+            let (l1, l2) = (-1.0 / tau_p, -1.0 / tau_v);
+            let e1 = (l1 * dt).exp();
+            // Smooth through the critically-damped limit τp = τv:
+            // c1 = (e2 - e1) / (l2 - l1) = dt * e1 * (exp(d) - 1) / d,  c0 = e1 - l1 * c1.
+            let d = (l2 - l1) * dt;
+            let phi1 = if d.abs() < 1e-6 {
+                1.0 + d * (0.5 + d * (1.0 / 6.0 + d / 24.0))
             } else {
-                tau_v
+                d.exp_m1() / d
             };
-            let (l1, l2) = (-1.0 / tau_p, -1.0 / tv);
-            let (e1, e2) = ((l1 * dt).exp(), (l2 * dt).exp());
-            let c1 = (e1 - e2) / (l1 - l2);
-            let c0 = (l1 * e2 - l2 * e1) / (l1 - l2);
+            let c1 = dt * e1 * phi1;
+            let c0 = e1 - l1 * c1;
             // A = [[0, 1], [−l1 l2, l1 + l2]];  expm(A dt) = c0 I + c1 A
             let f = [[c0, c1], [-l1 * l2 * c1, c0 + c1 * (l1 + l2)]];
             let s = [[sigma, 0.0], [0.0, sigma * l1 * l2]];
@@ -341,6 +346,12 @@ fn transition(model: Model, sigma: f64, tau_p: f64, tau_v: f64, dt: f64) -> (M2,
             ];
             q[0][0] = q[0][0].max(0.0);
             q[1][1] = q[1][1].max(0.0);
+            // Small-dt floor to prevent catastrophic cancellation in Q = Σ - FΣFᵀ.
+            if dt > 0.0 && q[0][0] == 0.0 {
+                let qv = 2.0 * sigma * (l1 * l2) * (-(l1 + l2));
+                q[0][0] = (qv * dt.powi(3) / 3.0).min(sigma);
+                q[1][1] = q[1][1].max((qv * dt).min(s[1][1]));
+            }
             let off = 0.5 * (q[0][1] + q[1][0]);
             let lim = (q[0][0] * q[1][1]).sqrt();
             q[0][1] = off.clamp(-lim, lim);
@@ -392,11 +403,23 @@ impl Spec<'_> {
     /// Exact Gaussian log-likelihood (Kalman filter), with the mean profiled out.
     fn loglik(&self, th: &[f64]) -> (f64, (f64, f64)) {
         let (sigma, tau_p, tau_v, err) = self.unpack(th);
-        if !sigma.is_finite() || sigma <= 0.0 {
+        if !sigma.is_finite() || sigma <= 0.0 || !err.is_finite() || err < 0.0 {
+            return (f64::NEG_INFINITY, (0.0, 0.0));
+        }
+        if self.model != Model::Iid && (!tau_p.is_finite() || tau_p <= 1e-9) {
+            return (f64::NEG_INFINITY, (0.0, 0.0));
+        }
+        if self.model == Model::Ouf && (!tau_v.is_finite() || tau_v <= 1e-9) {
             return (f64::NEG_INFINITY, (0.0, 0.0));
         }
         let p0: M2 = match self.model {
-            Model::Ouf => [[sigma, 0.0], [0.0, sigma / (tau_p * tau_v)]],
+            Model::Ouf => {
+                let v0 = sigma / (tau_p * tau_v);
+                if !v0.is_finite() {
+                    return (f64::NEG_INFINITY, (0.0, 0.0));
+                }
+                [[sigma, 0.0], [0.0, v0]]
+            }
             _ => [[sigma, 0.0], [0.0, 0.0]],
         };
         let mut p = p0;
@@ -440,15 +463,12 @@ impl Spec<'_> {
                 s[c][0] += k[0] * inn[c];
                 s[c][1] += k[1] * inn[c];
             }
-            let row = [p[0][0], p[0][1]];
-            for a in 0..2 {
-                for b in 0..2 {
-                    p[a][b] -= k[a] * row[b];
-                }
-            }
-            let sym = 0.5 * (p[0][1] + p[1][0]);
-            p[0][1] = sym;
-            p[1][0] = sym;
+            // Joseph-form covariance update preserves symmetry and PSD under small r.
+            let a = 1.0 - k[0];
+            let p00 = (a * a * p[0][0] + k[0] * k[0] * r).max(0.0);
+            let p01 = a * (p[0][1] - k[1] * p[0][0]) + k[0] * k[1] * r;
+            let p11 = (p[1][1] - 2.0 * k[1] * p[0][1] + k[1] * k[1] * (p[0][0] + r)).max(0.0);
+            p = [[p00, p01], [p01, p11]];
             ldet += sv.ln();
             axx += inn[0] * inn[0] / sv;
             ax1 += inn[0] * inn[2] / sv;
@@ -543,8 +563,34 @@ fn nelder_mead(f: &dyn Fn(&[f64]) -> f64, x0: &[f64], step: f64, iters: usize) -
     (b.0, b.1)
 }
 
-/// Inverse of a small symmetric matrix (Gauss–Jordan); `None` if singular / not positive.
+/// True if symmetric matrix `a` is strictly positive definite (Cholesky test).
+fn is_pos_def(a: &[Vec<f64>]) -> bool {
+    let n = a.len();
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut s = a[i][j];
+            for k in 0..j {
+                s -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !(s > 1e-12) || !s.is_finite() {
+                    return false;
+                }
+                l[i][j] = s.sqrt();
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    true
+}
+
+/// Inverse of a small symmetric matrix (Gauss–Jordan); `None` if singular / not positive definite.
 fn invert(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    if !is_pos_def(a) {
+        return None;
+    }
     let n = a.len();
     let mut m: Vec<Vec<f64>> = a
         .iter()
@@ -577,7 +623,9 @@ fn invert(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
         }
     }
     let inv: Vec<Vec<f64>> = m.into_iter().map(|r| r[n..].to_vec()).collect();
-    (0..n).all(|i| inv[i][i] > 0.0).then_some(inv)
+    (0..n)
+        .all(|i| inv[i][i] > 0.0 && inv[i][i].is_finite())
+        .then_some(inv)
 }
 
 /// Per-axis error variance per fix for `FromFixes` (missing radii → median radius).
@@ -596,6 +644,20 @@ fn known_errors(obs: &[Obs], mode: ErrorMode) -> Vec<f64> {
 
 /// Fit one model by maximum likelihood.
 pub fn fit(obs: &[Obs], model: Model, err: ErrorMode) -> Option<Fit> {
+    let vg = if model != Model::Iid || err == ErrorMode::Estimate {
+        Some(variogram(obs))
+    } else {
+        None
+    };
+    fit_with_vario(obs, model, err, vg.as_deref())
+}
+
+fn fit_with_vario(
+    obs: &[Obs],
+    model: Model,
+    err: ErrorMode,
+    vg: Option<&[VarioPoint]>,
+) -> Option<Fit> {
     if obs.len() < 5 {
         return None;
     }
@@ -620,7 +682,7 @@ pub fn fit(obs: &[Obs], model: Model, err: ErrorMode) -> Option<Fit> {
     let dur = (obs[n - 1].t - obs[0].t).max(1.0);
     let mdt = median_dt(obs).unwrap_or(dur / n as f64).max(1.0);
     // starting values from the variogram
-    let vg = variogram(obs);
+    let vg = vg.unwrap_or(&[]);
     let tau0 = vg
         .iter()
         .find(|p| p.gamma >= 0.63 * var)
@@ -634,17 +696,22 @@ pub fn fit(obs: &[Obs], model: Model, err: ErrorMode) -> Option<Fit> {
         .max(var * 1e-6);
     let lo_t = 1.0f64.ln();
     let hi_t = (dur * 1e3).ln();
+    let names = spec.names();
+    let tau_idxs: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, nm)| nm.starts_with("ln τ"))
+        .map(|(i, _)| i)
+        .collect();
     let obj = |th: &[f64]| -> f64 {
         // keep timescales in a sane range
         let mut pen = 0.0;
-        for (i, name) in spec.names().iter().enumerate() {
-            if name.starts_with("ln τ") {
-                if th[i] < lo_t {
-                    pen += (lo_t - th[i]).powi(2) * 1e3;
-                }
-                if th[i] > hi_t {
-                    pen += (th[i] - hi_t).powi(2) * 1e3;
-                }
+        for &i in &tau_idxs {
+            if th[i] < lo_t {
+                pen += (lo_t - th[i]).powi(2) * 1e3;
+            }
+            if th[i] > hi_t {
+                pen += (th[i] - hi_t).powi(2) * 1e3;
             }
         }
         let (ll, _) = spec.loglik(th);
@@ -743,9 +810,10 @@ pub fn fit(obs: &[Obs], model: Model, err: ErrorMode) -> Option<Fit> {
 
 /// Fit all three models (best AICc first).
 pub fn select(obs: &[Obs], err: ErrorMode) -> Vec<Fit> {
+    let vg = variogram(obs);
     let mut v: Vec<Fit> = Model::ALL
         .iter()
-        .filter_map(|m| fit(obs, *m, err))
+        .filter_map(|m| fit_with_vario(obs, *m, err, Some(&vg)))
         .collect();
     v.sort_by(|a, b| a.aicc.total_cmp(&b.aicc));
     v
@@ -993,11 +1061,15 @@ pub fn circle(proj: &Proj, c: (f64, f64), r: f64, q: f64) -> Contour {
 /// Kernel density estimate with an isotropic Gaussian kernel of bandwidth `h` (m): the
 /// smallest region holding fraction `q` of the density, for each `q`.
 pub fn kde(obs: &[Obs], proj: &Proj, h: f64, qs: &[f64]) -> Vec<Contour> {
-    if obs.len() < 3 || !(h > 0.0) {
+    let finite: Vec<&Obs> = obs
+        .iter()
+        .filter(|o| o.x.is_finite() && o.y.is_finite())
+        .collect();
+    if finite.len() < 3 || !h.is_finite() || !(h > 0.0) {
         return Vec::new();
     }
     let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    for o in obs {
+    for o in &finite {
         x0 = x0.min(o.x);
         x1 = x1.max(o.x);
         y0 = y0.min(o.y);
@@ -1010,7 +1082,7 @@ pub fn kde(obs: &[Obs], proj: &Proj, h: f64, qs: &[f64]) -> Vec<Contour> {
     let nx = ((x1 - x0) / cell).ceil() as usize + 1;
     let ny = ((y1 - y0) / cell).ceil() as usize + 1;
     let mut g = vec![0.0f64; nx * ny];
-    for o in obs {
+    for o in &finite {
         // bilinear binning
         let fx = (o.x - x0) / cell;
         let fy = (o.y - y0) / cell;
@@ -1129,11 +1201,11 @@ fn march(d: &[f64], nx: usize, ny: usize, level: f64) -> Vec<[(f64, f64); 2]> {
                 4 => {
                     let mean = (c[0] + c[1] + c[2] + c[3]) / 4.0;
                     if (mean < level) == (c[0] < level) {
-                        out.push([pts[0], pts[3]]);
-                        out.push([pts[1], pts[2]]);
-                    } else {
                         out.push([pts[0], pts[1]]);
                         out.push([pts[2], pts[3]]);
+                    } else {
+                        out.push([pts[0], pts[3]]);
+                        out.push([pts[1], pts[2]]);
                     }
                 }
                 _ => {}
@@ -1462,13 +1534,21 @@ pub fn hmm(obs: &[Obs], k: usize) -> Option<Hmm> {
             }
         }
         ll = (0..t_n).map(|t| c[t].ln() + off[t]).sum();
+        if !ll.is_finite() {
+            return None;
+        }
         let mut beta = vec![vec![1.0; k]; t_n];
         for t in (0..t_n - 1).rev() {
+            let mut bsum = 0.0;
             for r in 0..k {
                 beta[t][r] = (0..k)
                     .map(|s| tm[r][s] * b[t + 1][s] * beta[t + 1][s])
-                    .sum::<f64>()
-                    / c[t + 1];
+                    .sum::<f64>();
+                bsum += beta[t][r];
+            }
+            let scale = bsum.max(1e-300);
+            for r in 0..k {
+                beta[t][r] /= scale;
             }
         }
         let mut xi = vec![vec![0.0; k]; k];
@@ -1481,10 +1561,19 @@ pub fn hmm(obs: &[Obs], k: usize) -> Option<Hmm> {
                 gam[t][s] = alpha[t][s] * beta[t][s] / z;
             }
             if t + 1 < t_n {
+                let mut xsum = 0.0;
+                let mut tmp = vec![vec![0.0; k]; k];
                 for r in 0..k {
                     for s in 0..k {
-                        xi[r][s] +=
-                            alpha[t][r] * tm[r][s] * b[t + 1][s] * beta[t + 1][s] / c[t + 1];
+                        tmp[r][s] = alpha[t][r] * tm[r][s] * b[t + 1][s] * beta[t + 1][s];
+                        xsum += tmp[r][s];
+                    }
+                }
+                if xsum > 1e-300 {
+                    for r in 0..k {
+                        for s in 0..k {
+                            xi[r][s] += tmp[r][s] / xsum;
+                        }
                     }
                 }
             }
@@ -1670,38 +1759,47 @@ pub fn change_points(obs: &[Obs], var: CpVar, mult: f64, min_len: usize) -> Opti
         s2 = (xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n as f64).max(1e-12) * 0.01;
     }
     let beta = mult.max(1e-6) * 2.0 * s2 * (n as f64).ln();
+    // Centre xs before prefix sums to avoid catastrophic cancellation on large-offset series.
+    let x_mean = xs.iter().sum::<f64>() / n as f64;
     let mut cs = vec![0.0; n + 1];
     let mut cs2 = vec![0.0; n + 1];
+    let mut cs_raw = vec![0.0; n + 1];
     for i in 0..n {
-        cs[i + 1] = cs[i] + xs[i];
-        cs2[i + 1] = cs2[i] + xs[i] * xs[i];
+        let xc = xs[i] - x_mean;
+        cs[i + 1] = cs[i] + xc;
+        cs2[i + 1] = cs2[i] + xc * xc;
+        cs_raw[i + 1] = cs_raw[i] + xs[i];
     }
     let cost = |s: usize, t: usize| {
         let l = (t - s) as f64;
         let sm = cs[t] - cs[s];
-        (cs2[t] - cs2[s]) - sm * sm / l
+        ((cs2[t] - cs2[s]) - sm * sm / l).max(0.0)
     };
     let mut f = vec![f64::INFINITY; n + 1];
     let mut last = vec![0usize; n + 1];
     f[0] = -beta;
-    let mut cand: Vec<usize> = vec![0];
+    let mut cand: Vec<usize> = Vec::new();
     for t in 1..=n {
+        // Only prune against `r = t - min_len`, which is now a legal predecessor for `t`
+        // and every future time `u >= t`.
+        if t >= min_len {
+            let r = t - min_len;
+            if f[r].is_finite() {
+                let fr = f[r];
+                let tol = 1e-9 * (1.0 + fr.abs());
+                cand.retain(|&s| f[s] + cost(s, r) <= fr + tol);
+                cand.push(r);
+            }
+        }
         let mut best = (f64::INFINITY, 0usize);
         for &s in &cand {
-            if t - s >= min_len && f[s].is_finite() {
-                let v = f[s] + cost(s, t) + beta;
-                if v < best.0 {
-                    best = (v, s);
-                }
+            let v = f[s] + cost(s, t) + beta;
+            if v < best.0 {
+                best = (v, s);
             }
         }
         f[t] = best.0;
         last[t] = best.1;
-        if f[t].is_finite() {
-            let ft = f[t];
-            cand.retain(|&s| t - s < min_len || !f[s].is_finite() || f[s] + cost(s, t) <= ft);
-            cand.push(t);
-        }
     }
     if !f[n].is_finite() {
         return None;
@@ -1720,7 +1818,7 @@ pub fn change_points(obs: &[Obs], var: CpVar, mult: f64, min_len: usize) -> Opti
         for &i in &at[s..e] {
             seg[i] = Some(k as u16);
         }
-        parts.push((at[s], at[e - 1], (cs[e] - cs[s]) / (e - s) as f64));
+        parts.push((at[s], at[e - 1], (cs_raw[e] - cs_raw[s]) / (e - s) as f64));
     }
     Some(Segments {
         var,
@@ -2008,5 +2106,40 @@ mod tests {
             e.est
         );
         assert!((with.sigma / sigma - 1.0).abs() < 0.4);
+    }
+
+    #[test]
+    fn observations_ignore_nan_and_critically_damped_ouf_is_smooth() {
+        let pts = vec![
+            (0, 47.0, 9.0, None),
+            (60, f64::NAN, 9.0, None),
+            (120, 47.01, 9.01, None),
+        ];
+        let (_, obs) = observations(&pts);
+        assert_eq!(obs.len(), 2);
+        assert!(obs.iter().all(|o| o.x.is_finite() && o.y.is_finite()));
+        // Critically damped τp == τv must match nearby τv smoothly.
+        let (f_eq, q_eq) = transition(Model::Ouf, 1e6, 3600.0, 3600.0, 600.0);
+        let (f_near, q_near) = transition(Model::Ouf, 1e6, 3600.0, 3599.9, 600.0);
+        assert!((f_eq[0][0] - f_near[0][0]).abs() < 1e-4);
+        assert!((f_eq[0][1] - f_near[0][1]).abs() < 1e-2);
+        assert!((q_eq[0][0] - q_near[0][0]).abs() / q_eq[0][0].max(1.0) < 1e-3);
+    }
+
+    #[test]
+    fn pelt_pruning_respects_min_len() {
+        let vals = [0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 3.0, 3.0, 10.0, 10.0];
+        let obs: Vec<Obs> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| Obs {
+                t: i as f64 * 60.0,
+                x,
+                y: 0.0,
+                err_m: None,
+            })
+            .collect();
+        let s = change_points(&obs, CpVar::Displacement, 1.0, 5).unwrap();
+        assert!(s.parts.iter().all(|&(a, b, _)| b - a + 1 >= 5));
     }
 }

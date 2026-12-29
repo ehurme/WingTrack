@@ -54,15 +54,24 @@ impl Storm {
         let y = self
             .pts
             .first()
-            .map(|p| crate::table::fmt_date(p.t)[..4].to_string())
+            .map(|p| {
+                let d = crate::table::fmt_date(p.t);
+                d.get(..4).unwrap_or("").to_string()
+            })
             .unwrap_or_default();
-        format!("{n} {y}")
+        if y.is_empty() { n } else { format!("{n} {y}") }
     }
     /// Interpolated position and intensity at `t` (inside the storm's lifetime).
     pub fn at(&self, t: i64) -> Option<Point> {
+        if self.pts.is_empty() {
+            return None;
+        }
         let (a, b) = self.time_range();
         if t < a || t > b {
             return None;
+        }
+        if self.pts.len() == 1 {
+            return Some(self.pts[0].clone());
         }
         let i = self
             .pts
@@ -190,6 +199,9 @@ pub fn parse(name: &str, bytes: &[u8], window: Option<(i64, i64)>) -> Result<Vec
         let (Some(lat), Some(lon)) = (t.num(row, Some(c_lat)), t.num(row, Some(c_lon))) else {
             continue;
         };
+        if lat.abs() > 90.0 || lon.abs() > 360.0 {
+            continue;
+        }
         let Some(ts) = crate::table::parse_time(t.get(row, Some(c_t))) else {
             continue;
         };
@@ -198,16 +210,20 @@ pub fn parse(name: &str, bytes: &[u8], window: Option<(i64, i64)>) -> Result<Vec
         }
         let pos = |c: Option<usize>| t.num(row, c).filter(|v| *v > 0.0).map(|v| v as f32);
         let sid = t.get(row, Some(c_sid)).trim().to_string();
+        if sid.is_empty() {
+            continue;
+        }
         let st = by.entry(sid.clone()).or_insert_with(|| Storm {
             sid,
             name: t.get(row, c_name).trim().to_string(),
             basin: t.get(row, c_basin).trim().to_string(),
             pts: Vec::new(),
         });
+        let lon = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
         st.pts.push(Point {
             t: ts,
             lat,
-            lon: if lon > 180.0 { lon - 360.0 } else { lon },
+            lon,
             wind_kt: pos(c_uw).or(pos(c_ww)),
             pres_hpa: pos(c_up).or(pos(c_wp)),
             sshs: t.num(row, c_ss).filter(|v| *v > -10.0).map(|v| v as i32),
@@ -275,9 +291,10 @@ mod tests {
             nearest(&v, 29.05, -89.8, t + 86_400 * 3, 500.0).is_none(),
             "storm over"
         );
-        // time window filter
+        // time window filter (1-point storm must not panic in `at()`)
         let w = parse("x.csv", NCEI.as_bytes(), Some((t, t + 86_400))).unwrap();
         assert_eq!(w[0].pts.len(), 1);
+        assert_eq!(w[0].at(w[0].pts[0].t).unwrap().t, w[0].pts[0].t);
     }
 
     #[test]

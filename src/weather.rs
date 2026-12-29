@@ -183,9 +183,16 @@ impl WeatherStore {
             return Some(*a);
         };
         let w = (t - h0) as f32 / 3600.0;
+        if w == 0.0 {
+            return Some(*a);
+        }
         let mut out = [f32::NAN; NV];
         for i in 0..NV {
-            out[i] = if i == WD10 || i == WD100 {
+            out[i] = if !a[i].is_finite() {
+                if w > 0.5 { b[i] } else { f32::NAN }
+            } else if !b[i].is_finite() {
+                if w <= 0.5 { a[i] } else { f32::NAN }
+            } else if i == WD10 || i == WD100 {
                 interp_angle(a[i], b[i], w)
             } else {
                 a[i] + (b[i] - a[i]) * w
@@ -227,12 +234,12 @@ impl WeatherStore {
         let mut n = 0;
         for (k, item) in req.cells.iter().zip(items) {
             let hourly = item.get("hourly").ok_or("response without 'hourly'")?;
-            let times: Vec<i64> = hourly
+            let times: Vec<Option<i64>> = hourly
                 .get("time")
                 .and_then(|t| t.as_array())
                 .ok_or("response without hourly.time")?
                 .iter()
-                .filter_map(|v| v.as_i64())
+                .map(|v| v.as_i64())
                 .collect();
             let cols: Vec<Vec<f32>> = VARS
                 .iter()
@@ -250,6 +257,7 @@ impl WeatherStore {
                 .collect();
             let series = self.cells.entry(*k).or_default();
             for (i, &t) in times.iter().enumerate() {
+                let Some(t) = t else { continue };
                 let mut v = [f32::NAN; NV];
                 for j in 0..NV {
                     v[j] = cols[j].get(i).copied().unwrap_or(f32::NAN);
@@ -288,8 +296,11 @@ pub fn plan_cell_days(
     // Needed (cell, day), including the next day for interpolation across midnight.
     let mut need: HashSet<(CellKey, i64)> = HashSet::new();
     for &(lat, lon, t) in points {
+        if !(lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0) {
+            continue;
+        }
         let k = cell_of(lat, lon);
-        for d in [day_of(t), day_of(t + 3600)] {
+        for d in [day_of(t), day_of(t.saturating_add(3600))] {
             if d <= latest_day && !done.contains(&(k, d)) {
                 need.insert((k, d));
             }
@@ -297,9 +308,13 @@ pub fn plan_cell_days(
     }
     let mut by_month: BTreeMap<(i32, u32), BTreeMap<CellKey, (i64, i64)>> = BTreeMap::new();
     for (k, d) in need {
-        let date = DateTime::<Utc>::from_timestamp(d * 86400, 0)
-            .expect("valid day")
-            .date_naive();
+        let Some(secs) = d.checked_mul(86400) else {
+            continue;
+        };
+        let Some(dt) = DateTime::<Utc>::from_timestamp(secs, 0) else {
+            continue;
+        };
+        let date = dt.date_naive();
         let e = by_month
             .entry((date.year(), date.month()))
             .or_default()
@@ -408,14 +423,15 @@ pub fn field_cells(tracks: &[Track], opts: &AnnotateOptions) -> Vec<CellKey> {
     }
     let m = opts.field_margin_deg as f64;
     let st = opts.field_stride.max(1);
-    let lo = cell_of((s - m).max(-90.0), w - m);
-    let hi = cell_of((n + m).min(90.0), e + m);
+    let lo = cell_of((s - m).clamp(-90.0, 90.0), (w - m).clamp(-180.0, 180.0));
+    let hi = cell_of((n + m).clamp(-90.0, 90.0), (e + m).clamp(-180.0, 180.0));
+    let (max_lat, max_lon) = ((90.0 / GRID) as i32, (180.0 / GRID) as i32);
     let snap = |a: i32| a.div_euclid(st) * st;
     let mut out = Vec::new();
-    let mut i = snap(lo.0);
-    while i <= hi.0 {
-        let mut j = snap(lo.1);
-        while j <= hi.1 {
+    let mut i = snap(lo.0).max(-max_lat);
+    while i <= hi.0.min(max_lat) {
+        let mut j = snap(lo.1).max(-max_lon);
+        while j <= hi.1.min(max_lon) {
             out.push((i, j));
             j += st;
         }
@@ -453,10 +469,11 @@ pub fn window_points(
                     continue;
                 };
                 let c = cell_of(la, lo);
-                let mut i = (c.0 - r).div_euclid(st) * st;
-                while i <= c.0 + r {
-                    let mut j = (c.1 - r).div_euclid(st) * st;
-                    while j <= c.1 + r {
+                let (max_lat, max_lon) = ((90.0 / GRID) as i32, (180.0 / GRID) as i32);
+                let mut i = ((c.0 - r).div_euclid(st) * st).max(-max_lat);
+                while i <= (c.0 + r).min(max_lat) {
+                    let mut j = ((c.1 - r).div_euclid(st) * st).max(-max_lon);
+                    while j <= (c.1 + r).min(max_lon) {
                         set.insert(((i, j), d));
                         j += st;
                     }

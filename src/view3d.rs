@@ -224,14 +224,15 @@ impl Proj {
         }
     }
     fn enu(&self, lat: f64, lon: f64, alt_m: f32) -> [f32; 3] {
-        let x = (lon - self.lon0).to_radians() * EARTH_KM * self.coslat;
+        let dlon = ((lon - self.lon0 + 540.0).rem_euclid(360.0)) - 180.0;
+        let x = dlon.to_radians() * EARTH_KM * self.coslat;
         let y = (lat - self.lat0).to_radians() * EARTH_KM;
         [x as f32, y as f32, alt_m / 1000.0 * self.exag]
     }
     fn latlon(&self, x: f32, y: f32) -> (f64, f64) {
         (
             self.lat0 + (y as f64 / EARTH_KM).to_degrees(),
-            self.lon0 + (x as f64 / (EARTH_KM * self.coslat)).to_degrees(),
+            self.lon0 + (x as f64 / (EARTH_KM * self.coslat.max(1e-3))).to_degrees(),
         )
     }
     fn project(&self, p: [f32; 3]) -> Option<Pos2> {
@@ -244,6 +245,41 @@ impl Proj {
             self.center.x + dot(d, self.r) / zc * self.scale,
             self.center.y - dot(d, self.u) / zc * self.scale,
         ))
+    }
+    /// Project a 3D line segment clipped to the near plane (`zc >= 1.0`), avoiding huge
+    /// screen-space projections that blow up `Shape::dashed_line`.
+    fn project_seg(&self, mut a: [f32; 3], mut b: [f32; 3]) -> Option<[Pos2; 2]> {
+        const NEAR: f32 = 1.0;
+        let za = dot(sub(a, self.eye), self.f);
+        let zb = dot(sub(b, self.eye), self.f);
+        if za < NEAR && zb < NEAR {
+            return None;
+        }
+        if za < NEAR {
+            let t = (NEAR - za) / (zb - za);
+            a = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+        } else if zb < NEAR {
+            let t = (NEAR - zb) / (za - zb);
+            b = [
+                b[0] + (a[0] - b[0]) * t,
+                b[1] + (a[1] - b[1]) * t,
+                b[2] + (a[2] - b[2]) * t,
+            ];
+        }
+        let pa = self.project(a)?;
+        let pb = self.project(b)?;
+        let lim = self.scale * 20.0;
+        if (pa.x - self.center.x).abs() > lim
+            && (pb.x - self.center.x).abs() > lim
+            && (pa.x - self.center.x).signum() == (pb.x - self.center.x).signum()
+        {
+            return None;
+        }
+        Some([pa, pb])
     }
     fn geo(&self, lat: f64, lon: f64, alt_m: f32) -> Option<Pos2> {
         self.project(self.enu(lat, lon, alt_m))
@@ -435,8 +471,11 @@ impl View3D {
                     p.trail.remove(0);
                 }
                 p.lat += (v as f64 * sim_s / 1000.0 / EARTH_KM).to_degrees();
-                p.lon += (u as f64 * sim_s / 1000.0 / (EARTH_KM * p.lat.to_radians().cos()))
-                    .to_degrees();
+                let cos_lat = p.lat.to_radians().cos().abs().max(1e-3);
+                p.lon += (u as f64 * sim_s / 1000.0 / (EARTH_KM * cos_lat)).to_degrees();
+                if !p.lat.is_finite() || !p.lon.is_finite() {
+                    p.age = p.max_age + 1;
+                }
             }
             self.particles[k] = ps;
         }
@@ -513,7 +552,11 @@ impl View3D {
             let r = (self.cam.dist * 1.6).max(100.0);
             let (s, w) = pr.latlon(self.cam.target[0] - r, self.cam.target[1] - r);
             let (n, e) = pr.latlon(self.cam.target[0] + r, self.cam.target[1] + r);
-            (s.max(-84.0), n.min(84.0), w.max(-179.9), e.min(179.9))
+            let s = s.clamp(-84.0, 83.9);
+            let n = n.clamp(s + 0.05, 84.0);
+            let w = w.clamp(-179.9, 179.8);
+            let e = e.clamp(w + 0.05, 179.9);
+            (s, n, w, e)
         };
         let tint = Color32::from_gray(((1.0 - self.ground_dim) * 255.0) as u8);
         let terr = self.terrain_src.clone();
@@ -625,6 +668,7 @@ impl View3D {
                     }
                 }
                 if self.particles_on && k < self.particles.len() {
+                    let mut pts: Vec<Pos2> = Vec::with_capacity(16);
                     for p in &self.particles[k] {
                         if p.trail.len() < 2 {
                             continue;
@@ -636,11 +680,8 @@ impl View3D {
                         let base_a = (90.0 + sp * 9.0).min(230.0) * if focus { 1.0 } else { 0.6 };
                         let fade_in = (p.age as f32 / 10.0).min(1.0)
                             * (1.0 - (p.age as f32 / p.max_age as f32).powi(4));
-                        let pts: Vec<Pos2> = p
-                            .trail
-                            .iter()
-                            .filter_map(|&(la, lo)| pr.geo(la, lo, h))
-                            .collect();
+                        pts.clear();
+                        pts.extend(p.trail.iter().filter_map(|&(la, lo)| pr.geo(la, lo, h)));
                         let m = pts.len();
                         for (q, seg) in pts.windows(2).enumerate() {
                             let a = (base_a * fade_in * (q + 1) as f32 / m as f32) as u8;
@@ -721,7 +762,6 @@ impl View3D {
         // so flight altitudes can be read against it (same vertical exaggeration).
         if let Some(sd) = &scene.structures {
             let (s, n, w, e) = view_bbox;
-            let tgt = self.cam.target;
             let mut vis: Vec<(f32, usize)> = sd
                 .items
                 .iter()
@@ -729,12 +769,13 @@ impl View3D {
                 .filter(|(_, x)| {
                     sd.params.counts(x) && x.lat >= s && x.lat <= n && x.lon >= w && x.lon <= e
                 })
-                .map(|(i, x)| {
+                .filter_map(|(i, x)| {
                     let p = pr.enu(x.lat, x.lon, 0.0);
-                    ((p[0] - tgt[0]).powi(2) + (p[1] - tgt[1]).powi(2), i)
+                    let depth = dot(sub(p, pr.eye), pr.f);
+                    (depth >= 1.0).then_some((depth, i))
                 })
                 .collect();
-            // the nearest few thousand, drawn far to near
+            // the nearest few thousand, drawn far to near by camera depth
             vis.sort_by(|a, b| a.0.total_cmp(&b.0));
             vis.truncate(4000);
             for &(_, i) in vis.iter().rev() {
@@ -796,39 +837,54 @@ impl View3D {
             let keep: Vec<usize> = (0..tr.fixes.len())
                 .filter(|&i| tr.fixes[i].error_m.is_none_or(|e| e <= scene.max_error_m))
                 .collect();
-            let mut prev: Option<(usize, Pos2, Pos2)> = None;
+            let mut prev: Option<(usize, [f32; 3], [f32; 3])> = None;
             for &i in &keep {
                 let f = &tr.fixes[i];
                 let future = scene.trail_to_cursor && f.t as f64 > scene.t_now;
                 let a = alt(i);
-                let (Some(p), Some(g)) = (pr.geo(f.lat, f.lon, a), pr.geo(f.lat, f.lon, gr[i]))
-                else {
-                    prev = None;
-                    continue;
-                };
+                let p3 = pr.enu(f.lat, f.lon, a);
+                let g3 = pr.enu(f.lat, f.lon, gr[i]);
                 let c = if future {
                     col.gamma_multiply(0.18)
                 } else {
                     col
                 };
-                if let Some((pi, pp, pg)) = prev {
+                if let Some((pi, pp3, pg3)) = prev {
                     let dt = (f.t - tr.fixes[pi].t) as f64;
-                    if self.show_shadows && !future {
+                    if self.show_shadows
+                        && !future
+                        && let Some([pg, g]) = pr.project_seg(pg3, g3)
+                    {
                         painter.line_segment(
                             [pg, g],
                             Stroke::new(1.0, Color32::from_black_alpha(110)),
                         );
                     }
-                    if dt > gap {
-                        painter.extend(Shape::dashed_line(&[pp, p], Stroke::new(1.6, c), 2.0, 4.0));
-                    } else {
-                        painter.line_segment([pp, p], Stroke::new(2.2, c));
+                    if let Some([pp, p]) = pr.project_seg(pp3, p3) {
+                        if dt > gap {
+                            if pp.distance(p) <= rect.width().max(rect.height()) * 4.0 {
+                                painter.extend(Shape::dashed_line(
+                                    &[pp, p],
+                                    Stroke::new(1.6, c),
+                                    2.0,
+                                    4.0,
+                                ));
+                            } else {
+                                painter.line_segment([pp, p], Stroke::new(1.6, c));
+                            }
+                        } else {
+                            painter.line_segment([pp, p], Stroke::new(2.2, c));
+                        }
                     }
                 }
-                if self.show_drop_lines && !future && tr.fixes[i].best_alt().is_some() {
+                if self.show_drop_lines
+                    && !future
+                    && tr.fixes[i].best_alt().is_some()
+                    && let Some([p, g]) = pr.project_seg(p3, g3)
+                {
                     painter.line_segment([p, g], Stroke::new(0.7, col.gamma_multiply(0.45)));
                 }
-                if !future {
+                if !future && let Some(p) = pr.project(p3) {
                     let sel = scene.selected == Some((ti, i));
                     painter.circle(
                         p,
@@ -838,7 +894,7 @@ impl View3D {
                     );
                     hits.push((p, ti, i));
                 }
-                prev = Some((i, p, g));
+                prev = Some((i, p3, g3));
             }
             // current position
             if let Some((la, lo, idx)) = tr.position_at(scene.t_now) {

@@ -58,6 +58,10 @@ pub(super) struct MoveUi {
     pub lc_queue: VecDeque<LcJob>,
     pub lc_inflight: usize,
     pub lc_run: u64,
+    /// When the oldest in-flight land-cover request was sent (for timeout watchdog).
+    pub lc_inflight_since: Option<f64>,
+    /// Track key whose stale results were just cleared (shown until next run or track switch).
+    pub stale_notice: Option<String>,
 }
 
 impl Default for MoveUi {
@@ -85,6 +89,8 @@ impl Default for MoveUi {
             lc_queue: VecDeque::new(),
             lc_inflight: 0,
             lc_run: 0,
+            lc_inflight_since: None,
+            stale_notice: None,
         }
     }
 }
@@ -119,6 +125,7 @@ pub(super) struct LcJob {
     key: String,
     fix: usize,
     err: Option<f64>,
+    radius_m: f64,
     url: String,
     run: u64,
 }
@@ -163,9 +170,11 @@ const FIT_MAX: usize = 20_000;
 impl WingApp {
     /// Fixes used by the analyses: inside the date filter and the max-error filter.
     fn mv_fixes(&self, ti: usize) -> Vec<usize> {
+        let Some(tr) = self.tracks.get(ti) else {
+            return Vec::new();
+        };
         let max_e = self.max_error_km * 1000.0;
-        self.tracks[ti]
-            .fixes
+        tr.fixes
             .iter()
             .enumerate()
             .filter(|(_, f)| {
@@ -177,7 +186,10 @@ impl WingApp {
 
     fn mv_fp(&self, ti: usize) -> (usize, i64, i64) {
         let idx = self.mv_fixes(ti);
-        let f = &self.tracks[ti].fixes;
+        let Some(tr) = self.tracks.get(ti) else {
+            return (0, 0, 0);
+        };
+        let f = &tr.fixes;
         (
             idx.len(),
             idx.first().map(|&i| f[i].t).unwrap_or(0),
@@ -228,6 +240,7 @@ impl WingApp {
             return Some(i);
         }
         self.selected_track
+            .filter(|&i| i < self.tracks.len())
             .or_else(|| (0..self.tracks.len()).find(|&i| self.tracks[i].visible))
     }
 
@@ -245,7 +258,7 @@ impl WingApp {
         let thinned = obs.len() > FIT_MAX;
         let fobs: Vec<Obs> = if thinned {
             (0..FIT_MAX)
-                .map(|k| obs[k * (obs.len() - 1) / (FIT_MAX - 1)])
+                .map(|k| obs[(k as u64 * (obs.len() - 1) as u64 / (FIT_MAX - 1) as u64) as usize])
                 .collect()
         } else {
             obs.clone()
@@ -457,7 +470,9 @@ impl WingApp {
             cand
         } else {
             (0..max)
-                .map(|k| cand[k * (cand.len() - 1) / (max - 1).max(1)])
+                .map(|k| {
+                    cand[(k as u64 * (cand.len() - 1) as u64 / (max - 1).max(1) as u64) as usize]
+                })
                 .collect()
         };
         let r = self.mv_ui.lc_radius_m;
@@ -474,6 +489,7 @@ impl WingApp {
                     key: key.clone(),
                     fix: i,
                     err: f.error_m.map(|e| e as f64),
+                    radius_m: r,
                     url: lc::getmap_url(&url, &layer, f.lat, f.lon, r, px),
                     run,
                 }
@@ -497,19 +513,56 @@ impl WingApp {
         slot.lc_failed = 0;
         slot.lc_err = None;
         slot.lc_run = run;
+        self.mv_ui.stale_notice = None;
         self.status(format!("{id}: sampling land cover around {n} fixes"));
     }
 
+    pub(super) fn cancel_landcover_for(&mut self, keys: &[String]) {
+        self.mv_ui.lc_queue.retain(|j| !keys.contains(&j.key));
+        for k in keys {
+            if let Some(r) = self.mv_ui.results.get_mut(k) {
+                r.lc_pending = 0;
+                r.lc_run = 0;
+            }
+        }
+    }
+
     pub(super) fn pump_landcover(&mut self, ctx: &egui::Context) {
+        // Watchdog: unstick lc_inflight if WMS requests hang for > 60 s (notably on WASM).
+        if self.mv_ui.lc_inflight > 0
+            && self
+                .mv_ui
+                .lc_inflight_since
+                .is_some_and(|t| self.now - t > 60.0)
+        {
+            self.mv_ui.lc_inflight = 0;
+            self.mv_ui.lc_inflight_since = None;
+            self.mv_ui.lc_queue.clear();
+            for r in self.mv_ui.results.values_mut() {
+                if r.lc_pending > 0 {
+                    r.lc_pending = 0;
+                    r.lc_run = 0;
+                    r.lc_ratios = lc::selection(&r.lc_samples);
+                }
+            }
+            self.status("! Land cover WMS request timed out");
+        }
         while self.mv_ui.lc_inflight < 4 {
             let Some(job) = self.mv_ui.lc_queue.pop_front() else {
                 return;
             };
             self.mv_ui.lc_inflight += 1;
+            self.mv_ui.lc_inflight_since.get_or_insert(self.now);
             let (tx, ctx2) = (self.tx.clone(), ctx.clone());
-            let req = ehttp::Request::get(&job.url);
+            let mut req = ehttp::Request::get(&job.url);
+            req.timeout = Some(std::time::Duration::from_secs(45));
             let LcJob {
-                key, fix, err, run, ..
+                key,
+                fix,
+                err,
+                radius_m,
+                run,
+                ..
             } = job;
             ehttp::fetch(req, move |res| {
                 let result = match res {
@@ -527,6 +580,7 @@ impl WingApp {
                     key,
                     fix,
                     err,
+                    radius_m,
                     run,
                     result,
                 });
@@ -540,10 +594,14 @@ impl WingApp {
         key: String,
         fix: usize,
         err: Option<f64>,
+        radius: f64,
         run: u64,
         result: Result<Vec<u8>, String>,
     ) {
         self.mv_ui.lc_inflight = self.mv_ui.lc_inflight.saturating_sub(1);
+        if self.mv_ui.lc_inflight == 0 {
+            self.mv_ui.lc_inflight_since = None;
+        }
         // superseded by a newer run for the same track, or cancelled
         if self.mv_ui.results.get(&key).is_none_or(|r| r.lc_run != run) {
             return;
@@ -551,7 +609,11 @@ impl WingApp {
         let Some(ti) = (0..self.tracks.len()).find(|&i| self.track_key(i) == key) else {
             return;
         };
-        let radius = self.mv_ui.lc_radius_m;
+        // Reject late responses if the track's fixes changed since this run started.
+        let fp = self.mv_fp(ti);
+        if self.mv_ui.results.get(&key).is_none_or(|r| r.fp != fp) {
+            return;
+        }
         let sample = result.and_then(|b| lc::decode(&b)).and_then(|w| {
             lc::sample(fix, &w, radius, err).ok_or_else(|| "no land-cover data".into())
         });
@@ -668,11 +730,14 @@ impl WingApp {
         let key = self.track_key(ti);
         let stale = self.mv_ui.results.get(&key).is_some_and(|r| r.fp != fp);
         if stale {
+            self.mv_ui.results.remove(&key);
+            self.mv_ui.stale_notice = Some(key.clone());
+        }
+        if self.mv_ui.stale_notice.as_deref() == Some(key.as_str()) {
             ui.colored_label(
                 Color32::from_rgb(255, 180, 80),
                 "The track's fixes changed since the last run – results cleared.",
             );
-            self.mv_ui.results.remove(&key);
         }
         ui.weak(format!("{n_fix} fixes"));
 
@@ -970,6 +1035,8 @@ impl WingApp {
                 ));
                 if ui.small_button("Cancel").clicked() {
                     self.mv_ui.lc_queue.clear();
+                    self.mv_ui.lc_inflight = 0;
+                    self.mv_ui.lc_inflight_since = None;
                     for r in self.mv_ui.results.values_mut() {
                         if r.lc_pending > 0 {
                             r.lc_pending = 0;
@@ -1257,6 +1324,9 @@ impl WingApp {
             let Some(r) = self.mv_ui.results.get(&self.track_key(i)) else {
                 continue;
             };
+            if r.fp != self.mv_fp(i) {
+                continue;
+            }
             let tr = &self.tracks[i];
             let b = r.fits.first();
             let q = self.mv_ui.q;
@@ -1355,22 +1425,51 @@ impl WingApp {
     pub(super) fn mv_apply(&mut self, v: &[f64]) {
         if let [e, q, m, show, fr, k, cv, cm, cmin, year, rad, max, time, ..] = v[..] {
             let u = &mut self.mv_ui;
-            u.err_mode = ErrorMode::ALL[(e as usize).min(2)];
-            u.q = q.clamp(0.5, 0.999);
-            for (b, on) in u.hr_methods.iter_mut().enumerate() {
-                *on = (m as u32 >> b) & 1 == 1;
+            if e.is_finite() {
+                u.err_mode = ErrorMode::ALL[(e.max(0.0) as usize).min(2)];
             }
-            u.show_hr = show != 0.0;
-            u.fpt_r_km = fr.max(0.0);
-            u.hmm_k = (k as usize).clamp(2, 3);
-            u.cp_var = CpVar::ALL[(cv as usize).min(1)];
-            u.cp_mult = cm.clamp(0.1, 50.0);
-            u.cp_min = (cmin as usize).clamp(2, 500);
-            u.lc_year = if year <= 2020.0 { 2020 } else { 2021 };
-            u.lc_layer = lc::worldcover_layer(u.lc_year).into();
-            u.lc_radius_m = rad.clamp(50.0, 20_000.0);
-            u.lc_max = (max as usize).clamp(10, 2000);
-            u.lc_time = LcTime::ALL[(time as usize).min(2)];
+            if q.is_finite() {
+                u.q = q.clamp(0.5, 0.999);
+            }
+            if m.is_finite() {
+                for (b, on) in u.hr_methods.iter_mut().enumerate() {
+                    *on = (m.max(0.0) as u32 >> b) & 1 == 1;
+                }
+            }
+            if show.is_finite() {
+                u.show_hr = show != 0.0;
+            }
+            if fr.is_finite() {
+                u.fpt_r_km = fr.clamp(0.0, 10_000.0);
+            }
+            if k.is_finite() {
+                u.hmm_k = (k.max(0.0) as usize).clamp(2, 3);
+            }
+            if cv.is_finite() {
+                u.cp_var = CpVar::ALL[(cv.max(0.0) as usize).min(1)];
+            }
+            if cm.is_finite() {
+                u.cp_mult = cm.clamp(0.1, 50.0);
+            }
+            if cmin.is_finite() {
+                u.cp_min = (cmin.max(0.0) as usize).clamp(2, 500);
+            }
+            if year.is_finite() {
+                u.lc_year = if year <= 2020.0 { 2020 } else { 2021 };
+                u.lc_layer = lc::worldcover_layer(u.lc_year).into();
+            }
+            if rad.is_finite() {
+                u.lc_radius_m = rad.clamp(50.0, 20_000.0);
+            }
+            if max.is_finite() {
+                u.lc_max = (max.max(0.0) as usize).clamp(10, 2000);
+            }
+            if time.is_finite() {
+                u.lc_time = LcTime::ALL[(time.max(0.0) as usize).min(2)];
+            }
+            if let Some(&all) = v.get(13).filter(|x| x.is_finite()) {
+                u.all = all != 0.0;
+            }
         }
     }
 }
@@ -1382,7 +1481,7 @@ fn mv_share_of(u: &MoveUi) -> String {
         .enumerate()
         .map(|(k, on)| (*on as u32) << k)
         .sum::<u32>();
-    format!(
+    let mut s = format!(
         "{},{},{},{},{},{},{},{},{},{},{},{},{}",
         ErrorMode::ALL
             .iter()
@@ -1403,7 +1502,11 @@ fn mv_share_of(u: &MoveUi) -> String {
             .iter()
             .position(|v| *v == u.lc_time)
             .unwrap_or(0),
-    )
+    );
+    if u.all {
+        s.push_str(",1");
+    }
+    s
 }
 
 /// Three significant digits.
@@ -1417,7 +1520,7 @@ fn sig3(v: f64) -> String {
 }
 
 fn csv_cell(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+    if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -1532,7 +1635,7 @@ mod tests {
                 Ok(img.clone())
             };
             a.mv_ui.lc_inflight += 1;
-            a.on_landcover(j.key, j.fix, j.err, j.run, res);
+            a.on_landcover(j.key, j.fix, j.err, j.radius_m, j.run, res);
         }
         let r = &a.mv_ui.results[&key];
         assert_eq!((r.lc_samples.len(), r.lc_failed, r.lc_pending), (11, 1, 0));

@@ -55,6 +55,7 @@ enum Msg {
     /// An Overpass (OpenStreetMap) answer for a batch of structure tiles.
     Overpass {
         tiles: Vec<crate::structures::Tile>,
+        run: u64,
         result: Result<String, String>,
     },
     /// IBTrACS cyclone table (ERDDAP subset or imported CSV), or one year file served
@@ -74,6 +75,7 @@ enum Msg {
         key: String,
         fix: usize,
         err: Option<f64>,
+        radius_m: f64,
         run: u64,
         result: Result<Vec<u8>, String>,
     },
@@ -142,13 +144,20 @@ struct CdsRun {
     stage: CdsStage,
     /// A request for this run is in flight.
     busy: bool,
+    /// App clock time when the current in-flight HTTP request was sent.
+    sent_at: f64,
     /// Don't poll again before this time (app clock, s).
     next_at: f64,
     polls: u32,
 }
 
+const CDS_TIMEOUT_S: f64 = 120.0;
+const CDS_MAX_POLLS: u32 = 180;
+const MAX_SHARE_URLS: usize = 16;
+
 /// Structures to draw on the map, and the steps to highlight (if on).
 type StructLayer<'a> = (
+    &'a crate::structures::StructureStore,
     crate::structures::Draw<'a>,
     Option<&'a HashSet<(usize, usize)>>,
 );
@@ -176,6 +185,8 @@ const OM_RETRIES: u8 = 6;
 enum OmFailure {
     Daily,
     Hourly,
+    /// HTTP 401/403 (bad API key): keep job retryable once key is fixed.
+    Auth,
     /// Worth retrying later (`minute`: the per-minute rate limit).
     Transient {
         minute: bool,
@@ -195,6 +206,9 @@ fn om_failure(e: &str) -> OmFailure {
             return OmFailure::Hourly;
         }
         return OmFailure::Transient { minute: true };
+    }
+    if e.starts_with("HTTP 401") || e.starts_with("HTTP 403") {
+        return OmFailure::Auth;
     }
     if e.starts_with("HTTP 4") {
         return OmFailure::Permanent;
@@ -219,19 +233,49 @@ fn om_failure(e: &str) -> OmFailure {
     OmFailure::Permanent
 }
 
-/// First line of an error, without a JSON wrapper.
+/// Redact `apikey=<value>` query parameters from any string before logging or displaying.
+fn redact_apikey(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("apikey=") {
+        out.push_str(&rest[..pos + 7]);
+        out.push_str("***");
+        let after = &rest[pos + 7..];
+        let end = after
+            .find(|c: char| c == '&' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// First line of an error, without a JSON wrapper (with any API key redacted).
 fn short_err(e: &str) -> String {
-    let reason = e
+    let clean = redact_apikey(e);
+    let reason = clean
         .split("\"reason\":\"")
         .nth(1)
         .and_then(|r| r.split('"').next())
         .map(|r| {
             format!(
                 "{} {r}",
-                e.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+                clean
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
             )
         });
-    reason.unwrap_or_else(|| e.lines().next().unwrap_or("").chars().take(120).collect())
+    reason.unwrap_or_else(|| {
+        clean
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect()
+    })
 }
 
 /// Point an Open-Meteo URL at the customer servers when the user has an API key.
@@ -240,8 +284,9 @@ fn om_url(url: &str, key: &str) -> String {
     if key.is_empty() {
         return url.to_string();
     }
+    let enc = share::pct_encode(key);
     format!(
-        "{}&apikey={key}",
+        "{}&apikey={enc}",
         url.replacen("https://", "https://customer-", 1)
     )
 }
@@ -819,6 +864,20 @@ pub struct WingApp {
     slice_cache: Option<(SliceKey, Option<FieldSlice>)>,
     curtain_metric: CurtainMetric,
     curtain_cache: Option<(CurtainKey, Option<Curtain>)>,
+    /// Cached 2D weather overlay (grid + isobars + centres) for the current hour.
+    wx_cache: Option<(WxCacheKey, Option<WxDraw>)>,
+    /// Cached 3D cloud-deck grids for the current hour.
+    clouds_cache: Option<(
+        CloudsCacheKey,
+        Option<(crate::wxfield::Grid, crate::wxfield::Grid)>,
+    )>,
+    /// Cached FFT spectrum of the currently displayed ACC burst.
+    acc_spec_cache: Option<(AccSpecKey, Vec<[f64; 2]>)>,
+    /// Structures download generation (ignores stale responses after reload) + timeout clock.
+    st_run: u64,
+    st_busy_since: Option<f64>,
+    /// UI context for waking up after background fetches/saves.
+    ui_ctx: Option<egui::Context>,
 
     // share links
     share_dialog: bool,
@@ -864,13 +923,17 @@ struct Recording {
     name: String,
 }
 
-type CurtainKey = (usize, u64, CurtainMetric, usize);
+type CurtainKey = (usize, u64, CurtainMetric, usize, i64, i64);
 type SliceKey = (i64, u64, Vec<usize>, (i32, i32, i32, i32));
+type WxCacheKey = (i64, usize, i32, crate::wxfield::FieldVar, bool, bool);
+type CloudsCacheKey = (i64, usize, i32);
+type AccSpecKey = (usize, usize, i64);
 
 impl WingApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = Self::blank();
+        app.ui_ctx = Some(cc.egui_ctx.clone());
         if let Some(link) = startup_link() {
             app.start_from_share(&ShareMap::decode(&link));
         } else if std::env::var("WINGTRACK_DEMO").is_ok() {
@@ -1018,6 +1081,12 @@ impl WingApp {
             slice_cache: None,
             curtain_metric: CurtainMetric::WindSupport,
             curtain_cache: None,
+            wx_cache: None,
+            clouds_cache: None,
+            acc_spec_cache: None,
+            st_run: 0,
+            st_busy_since: None,
+            ui_ctx: None,
         };
         let _ = app.memory.set_zoom(5.0);
         app.memory.center_at(lon_lat(9.17, 47.67));
@@ -1047,7 +1116,7 @@ impl WingApp {
                 } else {
                     ChartVar::Curtain
                 };
-                app.selected_track = Some(0);
+                app.selected_track = (!app.tracks.is_empty()).then_some(0);
                 if v == "profile" {
                     app.t_now = app.t_min + 0.3 * (app.t_max - app.t_min);
                 }
@@ -1144,11 +1213,27 @@ impl WingApp {
                     wind3d::annotate(&mut self.tracks, &self.profiles);
                 }
                 self.selected = None;
+                self.sanitize_selection();
                 self.fit_pending = true;
                 self.view3d.request_fit();
                 self.curtain_cache = None;
             }
             Err(e) => self.status(format!("! {e}")),
+        }
+    }
+
+    /// Ensure `selected`, `selected_track`, and `date_edit` never hold out-of-bounds indices.
+    fn sanitize_selection(&mut self) {
+        if self.selected_track.is_some_and(|i| i >= self.tracks.len()) {
+            self.selected_track = None;
+        }
+        if let Some((ti, fi)) = self.selected
+            && self.tracks.get(ti).is_none_or(|t| fi >= t.fixes.len())
+        {
+            self.selected = None;
+        }
+        if self.date_edit.is_some_and(|i| i >= self.tracks.len()) {
+            self.date_edit = None;
         }
     }
 
@@ -1170,31 +1255,40 @@ impl WingApp {
         h.finish()
     }
 
-    /// Local files packed for embedding in a link (cached).
-    fn packed_data(&mut self) -> String {
+    /// Local files packed for embedding in a link (cached; returns a borrow without cloning).
+    fn packed_data(&mut self) -> &str {
         let key = self.files_key();
-        if let Some((k, s)) = &self.packed_cache
-            && *k == key
-        {
-            return s.clone();
+        if self.packed_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let files: Vec<share::EmbeddedFile> = self
+                .files
+                .iter()
+                .filter(|f| f.origin == FileOrigin::Local)
+                .map(|f| share::EmbeddedFile {
+                    name: f.name.clone(),
+                    firmware: f.forced.clone().unwrap_or_default(),
+                    bytes: f.bytes.clone(),
+                })
+                .collect();
+            let s = if files.is_empty() {
+                String::new()
+            } else {
+                share::pack_files(&files)
+            };
+            self.packed_cache = Some((key, s));
         }
-        let files: Vec<share::EmbeddedFile> = self
-            .files
+        self.packed_cache
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .unwrap_or("")
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn local_raw_bytes(&self) -> usize {
+        self.files
             .iter()
             .filter(|f| f.origin == FileOrigin::Local)
-            .map(|f| share::EmbeddedFile {
-                name: f.name.clone(),
-                firmware: f.forced.clone().unwrap_or_default(),
-                bytes: f.bytes.clone(),
-            })
-            .collect();
-        let s = if files.is_empty() {
-            String::new()
-        } else {
-            share::pack_files(&files)
-        };
-        self.packed_cache = Some((key, s.clone()));
-        s
+            .map(|f| f.bytes.len())
+            .sum()
     }
 
     /// The whole dashboard as link parameters. `embed`: include local data files.
@@ -1229,7 +1323,9 @@ impl WingApp {
         }
         if embed {
             let packed = self.packed_data();
-            m.set_if(!packed.is_empty(), "emb", packed);
+            if !packed.is_empty() {
+                m.set("emb", packed);
+            }
         }
         // ---- view
         m.set(
@@ -1411,7 +1507,7 @@ impl WingApp {
             m.set(
                 "acc",
                 format!(
-                    "{},{},{},{},{},{},{}",
+                    "{},{},{},{},{},{},{},{}",
                     r(ap.band.0 as f64, 2),
                     r(ap.band.1 as f64, 2),
                     r(ap.flight_g as f64, 3),
@@ -1420,7 +1516,8 @@ impl WingApp {
                     r(ap.window_s as f64, 2),
                     self.acc_slope
                         .map(|x| format!("{x}"))
-                        .unwrap_or_else(|| "0".into())
+                        .unwrap_or_else(|| "0".into()),
+                    ap.use_labels as u8,
                 ),
             );
         }
@@ -1453,8 +1550,10 @@ impl WingApp {
         let mvs = self.mv_share();
         let mv_default = WingApp::mv_default_share();
         m.set_if(mvs != mv_default, "mv", mvs);
+        let custom_wms = self.mv_ui.lc_url != crate::landcover::TERRASCOPE_WMS
+            || self.mv_ui.lc_layer != crate::landcover::worldcover_layer(self.mv_ui.lc_year);
         m.set_if(
-            self.mv_ui.lc_url != crate::landcover::TERRASCOPE_WMS,
+            custom_wms,
             "mvw",
             format!("{}|{}", self.mv_ui.lc_url, self.mv_ui.lc_layer),
         );
@@ -1509,31 +1608,80 @@ impl WingApp {
             self.wx_centres = p.get(2) == Some(&"1");
         }
         self.storms_fetch_pending = m.get("tc") == Some("1");
-        if let [lo, hi, fl, pk, k, win, slope, ..] = m.nums("acc")[..] {
+        let acc_v = m.nums("acc");
+        if let [lo, hi, fl, pk, k, win, slope, ..] = acc_v[..] {
+            let def = crate::acc::Params::default();
+            let lo = if lo.is_finite() {
+                (lo as f32).clamp(0.1, 100.0)
+            } else {
+                def.band.0
+            };
+            let hi = if hi.is_finite() {
+                (hi as f32).clamp(lo + 0.1, 200.0)
+            } else {
+                def.band.1
+            };
+            let fl = if fl.is_finite() {
+                (fl as f32).clamp(0.01, 20.0)
+            } else {
+                def.flight_g
+            };
+            let pk = if pk.is_finite() {
+                (pk as f32).clamp(0.0, 1.0)
+            } else {
+                def.min_peak_frac
+            };
+            let k = if k.is_finite() {
+                (k.max(0.0) as usize).min(8)
+            } else {
+                def.k
+            };
+            let win = if win.is_finite() {
+                (win as f32).clamp(0.2, 60.0)
+            } else {
+                def.window_s
+            };
+            let use_labels = acc_v
+                .get(7)
+                .filter(|v| v.is_finite())
+                .map_or(def.use_labels, |&v| v != 0.0);
             self.acc_params = crate::acc::Params {
-                band: (lo as f32, hi as f32),
-                flight_g: fl as f32,
-                min_peak_frac: pk as f32,
-                k: (k as usize).min(8),
-                window_s: win as f32,
-                ..Default::default()
+                band: (lo, hi),
+                flight_g: fl,
+                min_peak_frac: pk,
+                k,
+                window_s: win,
+                use_labels,
+                ..def
             };
             self.acc_edit = self.acc_params;
-            self.acc_slope = (slope > 0.0).then_some(slope);
+            self.acc_slope = (slope.is_finite() && slope > 0.0).then_some(slope);
         }
         self.mv_ui = Default::default();
         self.mv_apply(&m.nums("mv"));
         if let Some((u, l)) = m.get("mvw").and_then(|w| w.split_once('|')) {
-            self.mv_ui.lc_url = u.to_string();
-            self.mv_ui.lc_layer = l.to_string();
+            if share::is_safe_share_url(u) {
+                self.mv_ui.lc_url = u.to_string();
+                self.mv_ui.lc_layer = l.to_string();
+            } else {
+                self.status(format!("! shared link: ignored unsafe WMS URL '{u}'"));
+            }
         }
         let stv = m.nums("st");
         self.st_on = m.get("st").is_some();
         if let [radius, other, minh, hl, ..] = stv[..] {
-            self.st_params.radius_m = (radius as f32).clamp(10.0, 50_000.0);
-            self.st_params.include_other = other != 0.0;
-            self.st_params.min_other_height_m = minh as f32;
-            self.st_highlight = hl != 0.0;
+            if radius.is_finite() {
+                self.st_params.radius_m = (radius as f32).clamp(10.0, 50_000.0);
+            }
+            if other.is_finite() {
+                self.st_params.include_other = other != 0.0;
+            }
+            if minh.is_finite() {
+                self.st_params.min_other_height_m = (minh as f32).clamp(0.0, 1000.0);
+            }
+            if hl.is_finite() {
+                self.st_highlight = hl != 0.0;
+            }
         }
         use share::from_name;
         if let Some(t) = m.get("tab") {
@@ -1544,7 +1692,7 @@ impl WingApp {
             };
         }
         if let Some(v) = m.f64("spd") {
-            self.speed_idx = (v as usize).min(SPEEDS.len() - 1);
+            self.speed_idx = (v.max(0.0) as usize).min(SPEEDS.len() - 1);
         }
         if let Some(b) = m.get("base").and_then(|b| from_name(&Basemap::ALL, b)) {
             self.basemap = b;
@@ -1556,7 +1704,11 @@ impl WingApp {
                 self.sat_on = true;
                 self.sat_layer = l;
             }
-            if let Some(o) = it.next().and_then(|o| o.parse::<f32>().ok()) {
+            if let Some(o) = it
+                .next()
+                .and_then(|o| o.parse::<f32>().ok())
+                .filter(|o| o.is_finite())
+            {
                 self.sat_opacity = o.clamp(0.1, 1.0);
             }
         }
@@ -1586,7 +1738,7 @@ impl WingApp {
             self.view3d.follow = has('F');
         }
         if let Some(e) = m.f64("err") {
-            self.max_error_km = e as f32;
+            self.max_error_km = (e as f32).clamp(0.05, 500.0);
         }
         if let Some(c) = m.get("chart").and_then(|c| from_name(&ChartVar::ALL, c)) {
             self.chart_var = c;
@@ -1609,7 +1761,11 @@ impl WingApp {
         }
         if let Some(w) = m.get("wx") {
             let p: Vec<&str> = w.split(',').collect();
-            let num = |i: usize| p.get(i).and_then(|v| v.parse::<f32>().ok());
+            let num = |i: usize| {
+                p.get(i)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+            };
             if let Some(v) = p
                 .first()
                 .and_then(|v| from_name(&[Model::Era5, Model::BestMatch], v))
@@ -1629,17 +1785,17 @@ impl WingApp {
                 self.opts.night_only = v != 0.0;
             }
             if let Some(v) = num(4) {
-                self.opts.max_segment_h = v;
+                self.opts.max_segment_h = v.clamp(1.0, 720.0);
             }
             if let Some(v) = num(5) {
-                self.opts.field_margin_deg = v;
+                self.opts.field_margin_deg = v.clamp(0.0, 15.0);
             }
             if let Some(v) = num(6) {
-                self.opts.field_stride = (v as i32).max(1);
+                self.opts.field_stride = (v as i32).clamp(1, 16);
             }
         }
         let f3 = m.nums("f3d");
-        if let Some(&a) = f3.first() {
+        if let Some(&a) = f3.first().filter(|v| v.is_finite()) {
             self.field_auto = a != 0.0;
         }
         if let Some(&st) = f3.get(1).filter(|v| v.is_finite()) {
@@ -1647,7 +1803,7 @@ impl WingApp {
             self.profiles.node_step = self.field_step_cells;
         }
         if let Some(&rad) = f3.get(2).filter(|v| v.is_finite()) {
-            self.field_radius_deg = rad as f32;
+            self.field_radius_deg = (rad as f32).clamp(0.5, 15.0);
         }
         if let Some(om) = m.get("w3d").and_then(|o| from_name(&OmModel::ALL, o)) {
             self.om_model = om;
@@ -1659,10 +1815,10 @@ impl WingApp {
             v.particles_on = x != 0.0;
         }
         if let Some(x) = g(1) {
-            v.particles_per_level = (x as usize).clamp(100, 2500);
+            v.particles_per_level = (x.max(0.0) as usize).clamp(100, 2500);
         }
         if let Some(x) = g(2) {
-            v.flow_hours_per_s = x as f32;
+            v.flow_hours_per_s = (x as f32).clamp(0.05, 48.0);
         }
         if let Some(x) = g(3) {
             v.show_planes = x != 0.0;
@@ -1677,18 +1833,18 @@ impl WingApp {
             v.show_shadows = x != 0.0;
         }
         if let Some(x) = g(7) {
-            v.ground_dim = x as f32;
+            v.ground_dim = (x as f32).clamp(0.0, 1.0);
         }
         if let Some(x) = g(8) {
-            v.default_alt_m = x as f32;
+            v.default_alt_m = (x as f32).clamp(0.0, 20_000.0);
         }
         if let Some(x) = g(9) {
-            v.gap_factor = x as f32;
+            v.gap_factor = (x as f32).clamp(1.0, 100.0);
         }
         v.terrain = g(10).is_some_and(|x| x != 0.0);
         v.show_clouds = g(11).is_some_and(|x| x != 0.0);
         if let Some(x) = m.f64("rl") {
-            v.raster_level = x as usize;
+            v.raster_level = (x.max(0.0) as usize).min(64);
         }
     }
 
@@ -1721,7 +1877,9 @@ impl WingApp {
                 d.split(';')
                     .filter_map(|kv| {
                         let (key, r) = kv.rsplit_once(':')?;
-                        let (a, b) = r.split_once('-')?;
+                        // Split at the first `-` after index 0 so negative (pre-1970) timestamps work.
+                        let sep = r.get(1..)?.find('-')? + 1;
+                        let (a, b) = (&r[..sep], &r[sep + 1..]);
                         Some((self.track_by_key(key)?, (a.parse().ok()?, b.parse().ok()?)))
                     })
                     .collect()
@@ -1858,7 +2016,18 @@ impl WingApp {
                 Err(err) => self.status(format!("! shared link: {err}")),
             }
         }
-        let urls: Vec<String> = m.get_all("data").map(|s| s.to_string()).collect();
+        let all_urls: Vec<String> = m.get_all("data").map(|s| s.to_string()).collect();
+        let mut urls = Vec::new();
+        for u in all_urls.into_iter().take(MAX_SHARE_URLS) {
+            let direct = share::direct_download_url(&u);
+            if share::is_safe_share_url(&direct) {
+                urls.push(u);
+            } else {
+                self.status(format!(
+                    "! shared link: ignored non-HTTPS or local URL '{u}'"
+                ));
+            }
+        }
         for u in &urls {
             let fw = forced.get(&share::file_name_from_url(u)).cloned();
             self.fetch_url(u.clone(), fw, true);
@@ -1890,6 +2059,7 @@ impl WingApp {
         // Dropbox / GitHub page links → direct downloads (also fixes older shared links).
         let url = share::direct_download_url(&url);
         let tx = self.tx.clone();
+        let ctx = self.ui_ctx.clone();
         ehttp::fetch(ehttp::Request::get(&url), move |res| {
             let msg = match res {
                 Ok(r) if r.ok && share::looks_like_html(&r.bytes) => Msg::FetchFailed {
@@ -1920,6 +2090,9 @@ impl WingApp {
                 },
             };
             let _ = tx.send(msg);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
         });
     }
 
@@ -1934,8 +2107,9 @@ impl WingApp {
                 return;
             }
             self.hash_synced_at = self.now;
-            // Embed data in the live address only while it stays short enough for every browser.
-            let embed = self.packed_data().len() <= 60_000;
+            // Embed data in the live address only while it stays short enough for every browser;
+            // skip expensive gzip compression altogether if raw local data is already huge.
+            let embed = self.local_raw_bytes() <= 256 * 1024 && self.packed_data().len() <= 60_000;
             let frag = self.share_map(embed).encode();
             if frag != self.last_hash {
                 if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
@@ -2048,10 +2222,14 @@ impl WingApp {
                 }
             });
         let url = self.url_input.trim().to_string();
-        if go && url.starts_with("http") {
-            self.status(format!("Downloading {url}…"));
-            self.fetch_url(url, None, false);
-            open = false;
+        if go {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                self.status(format!("Downloading {url}…"));
+                self.fetch_url(url, None, false);
+                open = false;
+            } else {
+                self.status("! URL must start with https:// or http://");
+            }
         }
         self.url_dialog = open;
     }
@@ -2060,6 +2238,7 @@ impl WingApp {
     /// undone and travels in share links).
     fn remove_fallen_tags(&mut self) {
         let mut cut = Vec::new();
+        let mut cut_idxs = Vec::new();
         let mut kept = 0;
         for i in 0..self.tracks.len() {
             if !self.tracks[i].visible {
@@ -2078,7 +2257,12 @@ impl WingApp {
                         kept += 1;
                         continue;
                     }
-                    self.tracks[i].set_date_filter(Some((start, f.cut_t - 1)));
+                    let tr = &mut self.tracks[i];
+                    tr.set_date_filter(Some((start, f.cut_t - 1)));
+                    for fx in tr.fixes.iter_mut().chain(tr.excluded_fixes.iter_mut()) {
+                        fx.mv = None;
+                    }
+                    cut_idxs.push(i);
                     cut.push(format!(
                         "{} ({} fixes from {}, {})",
                         self.tracks[i].id,
@@ -2090,6 +2274,8 @@ impl WingApp {
                 None => kept += 1,
             }
         }
+        let keys: Vec<String> = cut_idxs.iter().map(|&i| self.track_key(i)).collect();
+        self.cancel_landcover_for(&keys);
         // refresh time range, selection and caches
         self.set_date_filter(&[], None);
         if cut.is_empty() {
@@ -2107,17 +2293,26 @@ impl WingApp {
 
     /// Restrict tracks `idxs` to `range` (or restore all data), keeping the time cursor.
     fn set_date_filter(&mut self, idxs: &[usize], range: Option<(i64, i64)>) {
+        let keys: Vec<String> = idxs
+            .iter()
+            .filter(|&&i| i < self.tracks.len())
+            .map(|&i| self.track_key(i))
+            .collect();
         for &i in idxs {
-            self.tracks[i].set_date_filter(range);
-            let tr = &mut self.tracks[i];
+            let Some(tr) = self.tracks.get_mut(i) else {
+                continue;
+            };
+            tr.set_date_filter(range);
             for f in tr.fixes.iter_mut().chain(tr.excluded_fixes.iter_mut()) {
                 f.mv = None;
             }
         }
+        self.cancel_landcover_for(&keys);
         let t = self.t_now;
         self.recompute_time_range();
         self.t_now = t.clamp(self.t_min, self.t_max);
         self.selected = None; // fix indices changed
+        self.sanitize_selection();
         self.curtain_cache = None;
     }
 
@@ -2315,6 +2510,7 @@ impl WingApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let tx = self.tx.clone();
+            let ctx = self.ui_ctx.clone();
             std::thread::spawn(move || {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name(name)
@@ -2326,6 +2522,9 @@ impl WingApp {
                         Err(e) => format!("! export failed: {e}"),
                     };
                     let _ = tx.send(Msg::Status(msg));
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
                 }
             });
         }
@@ -2411,6 +2610,8 @@ impl WingApp {
             tr.color = PALETTE[self.tracks.len() % PALETTE.len()];
             self.tracks.push(tr);
         }
+        self.selected = None;
+        self.sanitize_selection();
         self.recompute_time_range();
         self.fit_pending = true;
         self.view3d.request_fit();
@@ -2510,6 +2711,7 @@ impl WingApp {
                 p.flight_g.to_bits(),
                 p.min_peak_frac.to_bits(),
                 p.k,
+                p.use_labels,
             )
                 .hash(&mut h);
             for s in &self.acc_sets {
@@ -2919,6 +3121,10 @@ impl WingApp {
                 .unwrap_or_default()
         ));
         let sr = b.sr as f64;
+        if !(sr.is_finite() && sr > 0.0) {
+            ui.weak("Invalid sample rate for this burst.");
+            return;
+        }
         let axes: Vec<Vec<[f64; 2]>> = (0..3)
             .map(|k| {
                 b.xyz
@@ -2928,23 +3134,32 @@ impl WingApp {
                     .collect()
             })
             .collect();
-        let dyn_: Vec<[f64; 3]> = b
-            .xyz
-            .iter()
-            .map(|v| {
-                [
-                    (v[0] - f.mean[0]) as f64,
-                    (v[1] - f.mean[1]) as f64,
-                    (v[2] - f.mean[2]) as f64,
-                ]
-            })
-            .collect();
-        let (fr, pw) = crate::acc::spectrum(&dyn_, sr);
-        let spec: Vec<[f64; 2]> = fr
-            .iter()
-            .zip(&pw)
-            .map(|(x, p)| [*x, p[0] + p[1] + p[2]])
-            .collect();
+        let spec_key = (si, bi, f.t_ms);
+        let spec = if let Some((k, cached)) = &self.acc_spec_cache
+            && *k == spec_key
+        {
+            cached.clone()
+        } else {
+            let dyn_: Vec<[f64; 3]> = b
+                .xyz
+                .iter()
+                .map(|v| {
+                    [
+                        (v[0] - f.mean[0]) as f64,
+                        (v[1] - f.mean[1]) as f64,
+                        (v[2] - f.mean[2]) as f64,
+                    ]
+                })
+                .collect();
+            let (fr, pw) = crate::acc::spectrum(&dyn_, sr);
+            let computed: Vec<[f64; 2]> = fr
+                .iter()
+                .zip(&pw)
+                .map(|(x, p)| [*x, p[0] + p[1] + p[2]])
+                .collect();
+            self.acc_spec_cache = Some((spec_key, computed.clone()));
+            computed
+        };
         let band = c.a.params.band;
         let w = ui.available_width();
         ui.horizontal(|ui| {
@@ -3030,7 +3245,18 @@ impl WingApp {
                 .map(|d| chrono::Datelike::year(&d))
                 .unwrap_or(1980)
         };
-        let years: Vec<i32> = (year(q.0)..=year(q.1)).collect();
+        let cur_year = chrono::Datelike::year(&chrono::Utc::now());
+        let y0 = year(q.0).clamp(1980, cur_year);
+        let y1 = year(q.1).clamp(1980, cur_year);
+        let years: Vec<i32> = if y0 <= y1 {
+            (y0..=y1).take(30).collect()
+        } else {
+            Vec::new()
+        };
+        if years.is_empty() {
+            self.status("IBTrACS: no years in range (archive starts in 1980)");
+            return;
+        }
         self.storms_years_left = years.len();
         self.storms_years_ok = 0;
         self.storms_acc.clear();
@@ -3197,6 +3423,7 @@ impl WingApp {
 
     /// ERA5 download options, data source, Annotate, progress / retry / cancel.
     fn era5_download_ui(&mut self, ui: &mut Ui) {
+        let old_model = self.opts.model;
         egui::ComboBox::from_label("model")
             .selected_text(self.opts.model.label())
             .show_ui(ui, |ui| {
@@ -3207,6 +3434,10 @@ impl WingApp {
                     Model::BestMatch.label(),
                 );
             });
+        if old_model != self.opts.model {
+            self.store.days.clear();
+            self.surface_field_days.clear();
+        }
         egui::ComboBox::from_label("wind level")
             .selected_text(self.opts.level.label())
             .show_ui(ui, |ui| {
@@ -3281,17 +3512,23 @@ impl WingApp {
             }
         }
         ui.horizontal_wrapped(|ui| {
-                    if !self.queue.is_empty()
+                    let has_cancelable = !self.queue.is_empty()
+                        || !self.cds_pending.is_empty()
+                        || !self.cds_running.is_empty();
+                    if has_cancelable
                         && ui
                             .button("Cancel downloads")
-                            .on_hover_text("Stop the queued requests (they can be resumed with 'Retry failed')")
+                            .on_hover_text("Stop the queued Open-Meteo / CDS requests (Open-Meteo jobs can be resumed with 'Retry failed')")
                             .clicked()
                     {
                         let n = self.queue.len();
+                        let nc = self.cds_pending.len() + self.cds_running.len();
                         self.failed_jobs.extend(self.queue.drain(..));
-                        self.req_total = self.req_total.saturating_sub(n);
+                        self.cds_pending.clear();
+                        self.cds_running.clear();
+                        self.req_total = self.req_total.saturating_sub(n + nc);
                         self.pause_until = 0.0;
-                        self.status(format!("Cancelled {n} queued request(s)"));
+                        self.status(format!("Cancelled {} queued/running request(s)", n + nc));
                     }
                     if !self.failed_jobs.is_empty()
                         && ui
@@ -3533,6 +3770,12 @@ impl WingApp {
 
     /// One Overpass request at a time (the public servers allow very few per IP).
     fn pump_structures(&mut self, ctx: &egui::Context) {
+        if self.st_busy && self.st_busy_since.is_some_and(|t| self.now - t > 210.0) {
+            self.st_busy = false;
+            self.st_busy_since = None;
+            self.st_run += 1;
+            self.status("! Overpass request timed out - continuing");
+        }
         if self.st_busy || self.st_queue.is_empty() {
             return;
         }
@@ -3548,6 +3791,8 @@ impl WingApp {
         let mut req = crate::structures::overpass_request(server, &tiles, true);
         req.timeout = Some(std::time::Duration::from_secs(200));
         self.st_busy = true;
+        self.st_busy_since = Some(self.now);
+        let run = self.st_run;
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         ehttp::fetch(req, move |res| {
             let result = match res {
@@ -3564,13 +3809,22 @@ impl WingApp {
                 )),
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Msg::Overpass { tiles, result });
+            let _ = tx.send(Msg::Overpass { tiles, run, result });
             ctx2.request_repaint();
         });
     }
 
-    fn on_overpass(&mut self, tiles: Vec<crate::structures::Tile>, result: Result<String, String>) {
+    fn on_overpass(
+        &mut self,
+        tiles: Vec<crate::structures::Tile>,
+        run: u64,
+        result: Result<String, String>,
+    ) {
+        if run != self.st_run {
+            return;
+        }
         self.st_busy = false;
+        self.st_busy_since = None;
         match result.and_then(|b| crate::structures::parse_overpass(&b)) {
             Ok(v) => {
                 let n = self.st_store.add(v);
@@ -3758,6 +4012,9 @@ impl WingApp {
                 self.st_retry.clear();
                 self.st_planned = None;
                 self.st_queue.clear();
+                self.st_busy = false;
+                self.st_busy_since = None;
+                self.st_run += 1;
             }
         });
         let Some(c) = &self.st_cache else {
@@ -3824,7 +4081,7 @@ impl WingApp {
         } else {
             self.t_min
         };
-        let total = ((self.t_max - t0).max(0.0) / dt).floor() as usize + 1;
+        let total = (((self.t_max - t0).max(0.0) / dt).floor() as usize).saturating_add(1);
         (t0, self.t_max, dt, total)
     }
 
@@ -4294,7 +4551,14 @@ impl WingApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (i, t) in self.tracks.iter().enumerate() {
             if t.visible {
-                (i, &t.id, t.fixes.len()).hash(&mut h);
+                (
+                    i,
+                    &t.id,
+                    t.fixes.len(),
+                    t.fixes.first().map(|f| f.t),
+                    t.fixes.last().map(|f| f.t),
+                )
+                    .hash(&mut h);
             }
         }
         h.finish()
@@ -4484,28 +4748,30 @@ impl WingApp {
         for id in stale {
             self.in_flight_t.remove(&id);
             if let Some(job) = self.in_flight.remove(&id) {
-                let n = self.retries.entry(job.url().to_string()).or_insert(0);
-                *n += 1;
-                if *n <= 2 {
+                let n = {
+                    let n = self.retries.entry(job.url().to_string()).or_insert(0);
+                    *n += 1;
+                    *n
+                };
+                if n <= OM_RETRIES {
                     self.status(format!(
-                        "Open-Meteo did not answer within {OM_TIMEOUT_S:.0} s - retrying"
+                        "Open-Meteo did not answer within {OM_TIMEOUT_S:.0} s - retry {n}/{OM_RETRIES}"
                     ));
                     self.queue.push_front(job);
                 } else {
                     self.req_done += 1;
                     self.req_failed += 1;
-                    match &job {
-                        Job::Surface(req) => self.store.mark_done(req),
-                        Job::Profile(req) => self.profiles.mark_done(req),
-                    }
-                    self.status("! Open-Meteo request timed out repeatedly - skipped".to_string());
+                    self.failed_jobs.push(job);
+                    self.status(format!(
+                        "! Open-Meteo request timed out {OM_RETRIES} times - kept for 'Retry failed'"
+                    ));
                     self.on_download_complete();
                 }
             }
         }
         if !self.queue.is_empty() && now < self.om_blocked_until {
             let n = self.queue.len();
-            self.queue.clear();
+            self.failed_jobs.extend(self.queue.drain(..));
             self.req_done += n;
             self.req_failed += n;
             self.wait_note = None;
@@ -4699,6 +4965,15 @@ impl WingApp {
                                     short_err(&e)
                                 ));
                             }
+                            OmFailure::Auth => {
+                                self.req_done += 1;
+                                self.req_failed += 1;
+                                self.failed_jobs.push(job);
+                                self.status(format!(
+                                    "! Open-Meteo refused the API key ({}) - check the key and use 'Retry failed'",
+                                    short_err(&e)
+                                ));
+                            }
                             OmFailure::Permanent => {
                                 self.req_done += 1;
                                 self.req_failed += 1;
@@ -4716,7 +4991,7 @@ impl WingApp {
                     self.on_download_complete();
                 }
                 Msg::Cds { run, result } => self.on_cds_response(run, result),
-                Msg::Overpass { tiles, result } => self.on_overpass(tiles, result),
+                Msg::Overpass { tiles, run, result } => self.on_overpass(tiles, run, result),
                 Msg::Cyclones {
                     name,
                     result,
@@ -4753,9 +5028,10 @@ impl WingApp {
                     key,
                     fix,
                     err,
+                    radius_m,
                     run,
                     result,
-                } => self.on_landcover(key, fix, err, run, result),
+                } => self.on_landcover(key, fix, err, radius_m, run, result),
                 Msg::StructFile { name, bytes } => {
                     match crate::table::Table::from_bytes(&name, &bytes)
                         .and_then(|t| crate::structures::from_table(&t))
@@ -4818,6 +5094,10 @@ impl WingApp {
                 }
             });
         if before != self.era5_source {
+            if self.era5_source == Era5Source::OpenMeteo {
+                // CDS lacks 100 m wind and cloud cover; let Open-Meteo refill those cells.
+                self.store.days.clear();
+            }
             crate::prefs::save(
                 "era5_source",
                 if self.era5_source == Era5Source::Cds {
@@ -4867,6 +5147,9 @@ impl WingApp {
                     ui.horizontal(|ui| {
                         if key_field(ui, &mut self.om_key, "paid-plan key") {
                             crate::prefs::save("open_meteo_key", self.om_key.trim());
+                            // Entering/changing a key lifts any previous free-tier IP block.
+                            self.om_blocked_until = 0.0;
+                            self.pause_until = 0.0;
                         }
                         ui.toggle_value(&mut self.show_keys, "👁");
                     });
@@ -4882,6 +5165,25 @@ impl WingApp {
 
     /// Start queued CDS jobs and send the next request of each running one.
     fn pump_cds(&mut self, ctx: &egui::Context) {
+        let now = self.now;
+        // Watchdog: drop hung CDS requests so downloads_idle() can never deadlock.
+        let timed_out: Vec<u64> = self
+            .cds_running
+            .iter()
+            .filter(|r| r.busy && now - r.sent_at > CDS_TIMEOUT_S)
+            .map(|r| r.id)
+            .collect();
+        for run in timed_out {
+            if let Some(pos) = self.cds_running.iter().position(|r| r.id == run) {
+                self.cds_running.remove(pos);
+                self.req_done += 1;
+                self.req_failed += 1;
+                self.status(format!(
+                    "! CDS request timed out after {CDS_TIMEOUT_S:.0} s"
+                ));
+                self.on_download_complete();
+            }
+        }
         while self.cds_running.len() < CDS_PARALLEL
             && let Some(job) = self.cds_pending.pop_front()
         {
@@ -4891,25 +5193,27 @@ impl WingApp {
                 job,
                 stage: CdsStage::Submit,
                 busy: false,
+                sent_at: 0.0,
                 next_at: 0.0,
                 polls: 0,
             });
         }
-        let now = self.now;
         let key = self.cds_key.clone();
         for r in self.cds_running.iter_mut().filter(|r| !r.busy) {
             if now < r.next_at {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(r.next_at - now));
                 continue;
             }
-            let req = match &r.stage {
+            let mut req = match &r.stage {
                 CdsStage::Submit => crate::cds::submit(&key, &r.job),
                 CdsStage::Poll(id) => crate::cds::status(&key, id),
                 CdsStage::Results(id) => crate::cds::results(&key, id),
                 // the download link is pre-signed: no key header
                 CdsStage::Download(href) => ehttp::Request::get(href),
             };
+            req.timeout = Some(std::time::Duration::from_secs_f64(CDS_TIMEOUT_S));
             r.busy = true;
+            r.sent_at = now;
             let (tx, ctx2, run) = (self.tx.clone(), ctx.clone(), r.id);
             ehttp::fetch(req, move |res| {
                 let result = res.map(|r| (r.status, r.bytes));
@@ -4966,6 +5270,9 @@ impl WingApp {
                             crate::cds::JobState::Failed(m) => Err(m),
                             crate::cds::JobState::Waiting => {
                                 r.polls += 1;
+                                if r.polls > CDS_MAX_POLLS {
+                                    return Err("CDS job stayed queued too long".into());
+                                }
                                 // 3 s, then gradually up to 15 s between polls
                                 r.next_at = self.now + (3.0 + r.polls as f64).min(15.0);
                                 Ok(Some(CdsStage::Poll(id)))
@@ -4988,15 +5295,16 @@ impl WingApp {
                 }
             }
         };
+        // Re-locate `run` because the 401/403 branch may have shrunk `self.cds_running`.
+        let Some(pos) = self.cds_running.iter().position(|r| r.id == run) else {
+            return;
+        };
         match step {
-            Ok(Some(next)) => self.cds_running[i].stage = next,
+            Ok(Some(next)) => self.cds_running[pos].stage = next,
             Ok(None) | Err(_) => {
-                let r = self.cds_running.remove(i);
+                let _r = self.cds_running.remove(pos);
                 if let Err(e) = step {
                     self.req_failed += 1;
-                    for d in r.job.start_day..=r.job.end_day {
-                        self.store.days.insert((r.job.cell, d));
-                    }
                     self.status(format!("! CDS: {e}"));
                 }
                 self.req_done += 1;
@@ -5051,6 +5359,7 @@ impl WingApp {
             return;
         }
         let merc = |lat: f64| {
+            let lat = lat.clamp(-85.0511, 85.0511);
             (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0)
                 .tan()
                 .ln()
@@ -5061,8 +5370,13 @@ impl WingApp {
         let zx = (rect.width() as f64 / (256.0 * dx)).log2();
         let zy = (rect.height() as f64 / (256.0 * dy)).log2();
         let z = (zx.min(zy) - 0.4).clamp(2.0, 15.0);
-        let _ = self.memory.set_zoom(z);
-        self.memory.center_at(lon_lat((c + d) / 2.0, (a + b) / 2.0));
+        if z.is_finite() {
+            let _ = self.memory.set_zoom(z);
+        }
+        self.memory.center_at(lon_lat(
+            ((c + d) / 2.0).clamp(-180.0, 180.0),
+            ((a + b) / 2.0).clamp(-85.0511, 85.0511),
+        ));
     }
 
     fn wind_palette(&self) -> WindPalette {
@@ -5143,7 +5457,9 @@ impl WingApp {
                 Some(0)
             });
         let Some(ti) = ti else { return };
-        let tr = &self.tracks[ti];
+        let Some(tr) = self.tracks.get(ti) else {
+            return;
+        };
         if tr.fixes.is_empty() {
             return;
         }
@@ -5242,9 +5558,43 @@ impl WingApp {
             self.files.clear();
             self.acc_files.clear();
             self.acc_sets.clear();
+            self.acc_cache = None;
+            self.acc_spec_cache = None;
+            self.acc_start_guessed.clear();
+            self.acc_start_text.clear();
             self.selected = None;
             self.selected_track = None;
+            self.date_edit = None;
+            self.playing = false;
+            self.t_min = 0.0;
+            self.t_max = 1.0;
+            self.t_now = 0.0;
             self.packed_cache = None;
+            self.mv_ui.results.clear();
+            self.mv_ui.lc_queue.clear();
+            self.mv_ui.lc_inflight = 0;
+            self.mv_ui.lc_inflight_since = None;
+            self.mv_ui.stale_notice = None;
+            self.st_planned = None;
+            self.st_queue.clear();
+            self.st_cache = None;
+            self.st_busy = false;
+            self.st_busy_since = None;
+            self.st_run += 1;
+            self.queue.clear();
+            self.cds_pending.clear();
+            self.cds_running.clear();
+            self.failed_jobs.clear();
+            self.field_days_requested.clear();
+            self.surface_field_days.clear();
+            self.storms.clear();
+            self.curtain_cache = None;
+            self.slice_cache = None;
+            self.wx_cache = None;
+            self.clouds_cache = None;
+            self.chart_x_view = None;
+            self.chart_full_x = None;
+            self.chart_full_x_acc = None;
         }
         if ui
             .button("Open URL…")
@@ -6038,8 +6388,10 @@ impl WingApp {
         let date = self.sat_layer.time_key(self.t_now as i64);
         let sat_key = (self.sat_layer, date.clone());
         if self.sat_on && !self.sat_tiles.contains_key(&sat_key) {
-            if self.sat_tiles.len() > 4 {
-                self.sat_tiles.clear();
+            if self.sat_tiles.len() >= 4
+                && let Some(evict) = self.sat_tiles.keys().find(|&k| k != &sat_key).cloned()
+            {
+                self.sat_tiles.remove(&evict);
             }
             self.sat_tiles.insert(
                 sat_key.clone(),
@@ -6052,6 +6404,27 @@ impl WingApp {
                 ),
             );
         }
+
+        let wx_key: WxCacheKey = (
+            (self.t_now as i64).div_euclid(3600),
+            self.store.hours(),
+            self.opts.field_stride,
+            self.wx_field,
+            self.wx_isobars,
+            self.wx_centres,
+        );
+        if self.wx_cache.as_ref().is_none_or(|(k, _)| *k != wx_key) {
+            let built = WxDraw::build(
+                &self.store,
+                self.t_now as i64,
+                self.opts.field_stride,
+                self.wx_field,
+                self.wx_isobars,
+                self.wx_centres,
+            );
+            self.wx_cache = Some((wx_key, built));
+        }
+        let wx_ref = self.wx_cache.as_ref().and_then(|(_, w)| w.as_ref());
 
         let mut interaction = Interaction::default();
         let layer = TrackLayer {
@@ -6073,6 +6446,7 @@ impl WingApp {
             },
             structs: self.st_cache.as_ref().filter(|_| self.st_on).map(|c| {
                 (
+                    &self.st_store,
                     crate::structures::Draw {
                         items: &self.st_store.items,
                         hits: &c.hits,
@@ -6081,14 +6455,7 @@ impl WingApp {
                     self.st_highlight.then_some(&c.near),
                 )
             }),
-            wx: WxDraw::build(
-                &self.store,
-                self.t_now as i64,
-                self.opts.field_stride,
-                self.wx_field,
-                self.wx_isobars,
-                self.wx_centres,
-            ),
+            wx: wx_ref,
             storms: (self.storms_on && !self.storms.is_empty()).then_some(&self.storms[..]),
             home_ranges,
             out: &mut interaction,
@@ -6199,8 +6566,12 @@ impl WingApp {
     }
 
     fn fix_tooltip(&self, ui: &Ui, ti: usize, fi: usize, pos: Pos2) {
-        let tr = &self.tracks[ti];
-        let f = &tr.fixes[fi];
+        let Some(tr) = self.tracks.get(ti) else {
+            return;
+        };
+        let Some(f) = tr.fixes.get(fi) else {
+            return;
+        };
         let mut s = format!("{} · {}\n{}", tr.id, tr.tag, fmt_time(f.t));
         if let Some(e) = f.error_m {
             s.push_str(&format!("\n± {:.1} km", e / 1000.0));
@@ -6229,21 +6600,22 @@ impl WingApp {
             egui::Order::Tooltip,
             egui::Id::unique("maptip"),
         ));
-        let galley_rect = painter.text(
-            pos + vec2(14.0, 0.0),
-            Align2::LEFT_TOP,
-            &s,
-            FontId::proportional(12.0),
-            Color32::WHITE,
+        let galley = painter.layout_no_wrap(s, FontId::proportional(12.0), Color32::WHITE);
+        let sz = galley.size();
+        let vp = ui.ctx().content_rect();
+        let p = pos2(
+            (pos.x + 14.0).clamp(
+                vp.left() + 8.0,
+                (vp.right() - sz.x - 10.0).max(vp.left() + 8.0),
+            ),
+            pos.y.clamp(
+                vp.top() + 8.0,
+                (vp.bottom() - sz.y - 10.0).max(vp.top() + 8.0),
+            ),
         );
-        painter.rect_filled(galley_rect.expand(5.0), 4.0, Color32::from_black_alpha(200));
-        painter.text(
-            pos + vec2(14.0, 0.0),
-            Align2::LEFT_TOP,
-            &s,
-            FontId::proportional(12.0),
-            Color32::WHITE,
-        );
+        let rect = Rect::from_min_size(p, sz);
+        painter.rect_filled(rect.expand(5.0), 4.0, Color32::from_black_alpha(200));
+        painter.galley(p, galley, Color32::WHITE);
     }
 
     fn map3d(&mut self, ui: &mut Ui) {
@@ -6252,8 +6624,10 @@ impl WingApp {
         let date = self.sat_layer.time_key(self.t_now as i64);
         let sat_key = (self.sat_layer, date.clone());
         if self.sat_on && !self.sat_tiles.contains_key(&sat_key) {
-            if self.sat_tiles.len() > 4 {
-                self.sat_tiles.clear();
+            if self.sat_tiles.len() >= 4
+                && let Some(evict) = self.sat_tiles.keys().find(|&k| k != &sat_key).cloned()
+            {
+                self.sat_tiles.remove(&evict);
             }
             self.sat_tiles.insert(
                 sat_key.clone(),
@@ -6266,6 +6640,28 @@ impl WingApp {
                 ),
             );
         }
+        let clouds = if self.view3d.show_clouds {
+            let ck: CloudsCacheKey = (
+                (self.t_now as i64).div_euclid(3600),
+                self.store.hours(),
+                self.opts.field_stride,
+            );
+            if self.clouds_cache.as_ref().is_none_or(|(k, _)| *k != ck) {
+                let t = self.t_now as i64;
+                let st = self.opts.field_stride;
+                let built = crate::wxfield::grid(&self.store, t, st, weather::cloud_base_m)
+                    .and_then(|base| {
+                        let low = crate::wxfield::grid(&self.store, t, st, |v| {
+                            Some(v[weather::CLOUD_LOW]).filter(|x| x.is_finite())
+                        })?;
+                        Some((base, low))
+                    });
+                self.clouds_cache = Some((ck, built));
+            }
+            self.clouds_cache.as_ref().and_then(|(_, c)| c.clone())
+        } else {
+            None
+        };
         let basemap = self.basemap;
         let base = self
             .base_tiles
@@ -6303,19 +6699,7 @@ impl WingApp {
                     params: self.st_params,
                 }
             }),
-            clouds: self
-                .view3d
-                .show_clouds
-                .then(|| {
-                    let t = self.t_now as i64;
-                    let st = self.opts.field_stride;
-                    let base = crate::wxfield::grid(&self.store, t, st, weather::cloud_base_m)?;
-                    let low = crate::wxfield::grid(&self.store, t, st, |v| {
-                        Some(v[weather::CLOUD_LOW]).filter(|x| x.is_finite())
-                    })?;
-                    Some((base, low))
-                })
-                .flatten(),
+            clouds,
         };
         let out = self.view3d.show(ui, scene);
         if let Some(sel) = out.clicked {
@@ -6354,7 +6738,11 @@ impl WingApp {
                     ui.selectable_value(&mut self.om_model, m, m.label());
                 }
             });
-        if old_model != self.om_model && !is_file && !self.profiles.is_empty() {
+        if old_model != self.om_model && !is_file {
+            // Cancel any queued 3D requests for the previous model.
+            let before = self.queue.len();
+            self.queue.retain(|j| !matches!(j, Job::Profile(_)));
+            self.req_total = self.req_total.saturating_sub(before - self.queue.len());
             self.profiles.use_open_meteo(self.om_model);
             self.field_days_requested.clear();
             self.reset_display_levels();
@@ -6549,11 +6937,17 @@ impl WingApp {
             ui.weak("No pressure-level wind yet - use \"Download along tracks\" or \"Import ERA5 cube…\" in the side panel.");
             return;
         }
+        let Some(tr) = self.tracks.get(ti) else {
+            ui.weak("No visible track.");
+            return;
+        };
         let key = (
             ti,
             self.profiles.generation,
             self.curtain_metric,
-            self.tracks[ti].fixes.len(),
+            tr.fixes.len(),
+            tr.fixes.first().map(|f| f.t).unwrap_or(0),
+            tr.fixes.last().map(|f| f.t).unwrap_or(0),
         );
         if self.curtain_cache.as_ref().is_none_or(|c| c.0 != key) {
             let c = wind3d::curtain(&self.profiles, &self.tracks[ti], self.curtain_metric, 300);
@@ -6737,9 +7131,9 @@ impl WingApp {
                 h,
             ))
         } else if let Some(ti) = self.chart_track()
-            && let Some((la, lo, idx)) = self.tracks[ti].position_at(self.t_now)
+            && let Some(tr) = self.tracks.get(ti)
+            && let Some((la, lo, idx)) = tr.position_at(self.t_now)
         {
-            let tr = &self.tracks[ti];
             let hd = tr.fixes.get(idx + 1).map(|b| {
                 geo::bearing_deg(tr.fixes[idx].lat, tr.fixes[idx].lon, b.lat, b.lon) as f32
             });
@@ -7194,7 +7588,7 @@ struct TrackLayer<'a> {
     /// Wind turbines & structures, plus steps to highlight.
     structs: Option<StructLayer<'a>>,
     /// ERA5 colour field, isobars and pressure centres at the cursor hour.
-    wx: Option<WxDraw>,
+    wx: Option<&'a WxDraw>,
     storms: Option<&'a [crate::cyclones::Storm]>,
     /// Home-range contours: (colour, width, dashed, (lat, lon) segments).
     home_ranges: Vec<movement_ui::HrLine>,
@@ -7593,7 +7987,7 @@ impl Plugin for TrackLayer<'_> {
         }
 
         // Wind turbines & tall structures, and the steps that passed close to turbines.
-        if let Some((sd, near)) = &self.structs {
+        if let Some((st_store, sd, near)) = &self.structs {
             if let Some(near) = near {
                 let halo = Color32::from_rgba_unmultiplied(255, 120, 20, 110);
                 for &(ti, fi) in near.iter() {
@@ -7611,8 +8005,19 @@ impl Plugin for TrackLayer<'_> {
                 }
             }
             let ppm = projector.scale_pixel_per_meter(projector.unproject(clip.center().to_vec2()));
+            let nw = projector.unproject(clip.left_top().to_vec2());
+            let se = projector.unproject(clip.right_bottom().to_vec2());
+            let (s_lat, n_lat) = (nw.y().min(se.y()) - 0.1, nw.y().max(se.y()) + 0.1);
+            let (w_lon, e_lon) = (nw.x().min(se.x()) - 0.1, nw.x().max(se.x()) + 0.1);
             let mut hovered: Option<(f32, usize, Pos2)> = None;
-            for (i, s) in sd.items.iter().enumerate() {
+            let crosses = (e_lon - w_lon) > 180.0;
+            let cand_iter: Vec<usize> = if crosses {
+                (0..sd.items.len()).collect()
+            } else {
+                st_store.candidates(s_lat, w_lon, n_lat, e_lon).collect()
+            };
+            for i in cand_iter {
+                let s = &sd.items[i];
                 if !sd.params.counts(s) {
                     continue;
                 }
@@ -8500,10 +8905,51 @@ mod share_tests {
     fn link_without_data_or_with_bad_data_is_harmless() {
         let mut b = WingApp::blank();
         b.start_from_share(&ShareMap::decode(
-            "#v=1&tab=3d&emb=%%%garbage&cb=Nope&t=abc",
+            "#v=1&tab=3d&emb=%%%garbage&cb=Nope&t=abc&mv=0,NaN,1,1,inf,2,0,NaN,5,2021,NaN,200,0&st=NaN,1,NaN,1&mvw=http://127.0.0.1:8080/wms|layer&data=http://localhost/secret.csv",
         ));
         assert!(b.tracks.is_empty());
         assert_eq!(b.view_tab, ViewTab::ThreeD);
         assert_eq!(b.color_by, ColorBy::Individual);
+        assert!(b.mv_ui.q.is_finite() && b.mv_ui.lc_radius_m.is_finite());
+        assert!(b.st_params.radius_m.is_finite() && b.st_params.min_other_height_m.is_finite());
+        assert_eq!(b.mv_ui.lc_url, crate::landcover::TERRASCOPE_WMS);
+        assert!(b.pending_share.is_none(), "unsafe data= URL was rejected");
+    }
+
+    #[test]
+    fn cds_401_on_second_parallel_job_does_not_panic_or_poison_cache() {
+        let mut a = WingApp::blank();
+        for id in 1..=3u64 {
+            a.cds_running.push(CdsRun {
+                id,
+                job: crate::cds::CellJob {
+                    cell: (190 + id as i32, 36),
+                    start_day: 20_000,
+                    end_day: 20_002,
+                },
+                stage: CdsStage::Submit,
+                busy: true,
+                sent_at: 0.0,
+                next_at: 0.0,
+                polls: 0,
+            });
+        }
+        // 2nd parallel job (index 1) fails with 401 first: must not panic on remove(i).
+        a.on_cds_response(2, Ok((401, br#"{"title":"bad key"}"#.to_vec())));
+        assert!(a.cds_running.is_empty());
+        assert!(a.cds_pending.is_empty());
+        assert!(
+            a.store.days.is_empty(),
+            "failed CDS days must remain retryable"
+        );
+    }
+
+    #[test]
+    fn apikey_redacted_and_auth_401_retryable() {
+        let e = "HTTP 401 https://customer-archive-api.open-meteo.com/v1/archive?latitude=47&apikey=SECRET123&models=era5";
+        let s = short_err(e);
+        assert!(!s.contains("SECRET123"), "{s}");
+        assert!(s.contains("apikey=***"), "{s}");
+        assert!(matches!(om_failure(e), OmFailure::Auth));
     }
 }

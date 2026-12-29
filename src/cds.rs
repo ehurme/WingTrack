@@ -119,6 +119,16 @@ pub enum JobState {
     Failed(String),
 }
 
+/// Check that a CDS `jobID` is a safe single path segment (no `/`, `?`, `#`, `..`).
+fn valid_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// `(job id, state)` from a submit or status response.
 pub fn parse_job(body: &str) -> Result<(String, JobState), String> {
     let j: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("bad JSON: {e}"))?;
@@ -127,6 +137,9 @@ pub fn parse_job(body: &str) -> Result<(String, JobState), String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| error_text(body))?
         .to_string();
+    if !valid_job_id(&id) {
+        return Err("invalid jobID in CDS response".into());
+    }
     let st = match j.get("status").and_then(|v| v.as_str()).unwrap_or("") {
         "successful" => JobState::Done,
         "failed" | "dismissed" | "deleted" => JobState::Failed(error_text(body)),
@@ -138,10 +151,15 @@ pub fn parse_job(body: &str) -> Result<(String, JobState), String> {
 /// Download link from a `/results` response.
 pub fn parse_results(body: &str) -> Result<String, String> {
     let j: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("bad JSON: {e}"))?;
-    j.pointer("/asset/value/href")
+    let href = j
+        .pointer("/asset/value/href")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .ok_or_else(|| error_text(body))
+        .ok_or_else(|| error_text(body))?;
+    if !href.starts_with("https://") {
+        return Err("CDS result href is not HTTPS".into());
+    }
+    Ok(href)
 }
 
 /// Human-readable message from a CDS error body (licence not accepted, bad key, ...).
@@ -186,15 +204,20 @@ pub fn payload_csv(bytes: &[u8]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// Upper bound on total inflated ZIP payload from CDS (guards against ZIP bombs).
+const MAX_ZIP_BYTES: usize = 64 * 1024 * 1024;
+
 /// Minimal ZIP reader (stored / deflate entries) via the central directory.
 fn unzip(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     use std::io::Read;
     let u16_at = |i: usize| {
-        b.get(i..i + 2)
+        let end = i.checked_add(2)?;
+        b.get(i..end)
             .map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
     };
     let u32_at = |i: usize| {
-        b.get(i..i + 4)
+        let end = i.checked_add(4)?;
+        b.get(i..end)
             .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
     };
     let eocd = (0..b.len().saturating_sub(21))
@@ -204,35 +227,59 @@ fn unzip(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let n = u16_at(eocd + 10).ok_or("bad ZIP")?;
     let mut p = u32_at(eocd + 16).ok_or("bad ZIP")?;
     let mut out = Vec::new();
+    let mut total = 0usize;
     for _ in 0..n {
         if !b.get(p..).is_some_and(|s| s.starts_with(b"PK\x01\x02")) {
             return Err("bad ZIP directory".into());
         }
-        let method = u16_at(p + 10).ok_or("bad ZIP")?;
-        let csize = u32_at(p + 20).ok_or("bad ZIP")?;
-        let (nl, xl, cl) = (
-            u16_at(p + 28).ok_or("bad ZIP")?,
-            u16_at(p + 30).ok_or("bad ZIP")?,
-            u16_at(p + 32).ok_or("bad ZIP")?,
-        );
-        let lh = u32_at(p + 42).ok_or("bad ZIP")?;
+        let method = u16_at(p.checked_add(10).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let csize = u32_at(p.checked_add(20).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let nl = u16_at(p.checked_add(28).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let xl = u16_at(p.checked_add(30).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let cl = u16_at(p.checked_add(32).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let lh = u32_at(p.checked_add(42).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let name_start = p.checked_add(46).ok_or("bad ZIP")?;
+        let name_end = name_start.checked_add(nl).ok_or("bad ZIP")?;
         let name =
-            String::from_utf8_lossy(b.get(p + 46..p + 46 + nl).ok_or("bad ZIP")?).into_owned();
-        p += 46 + nl + xl + cl;
-        let data_at =
-            lh + 30 + u16_at(lh + 26).ok_or("bad ZIP")? + u16_at(lh + 28).ok_or("bad ZIP")?;
-        let raw = b.get(data_at..data_at + csize).ok_or("truncated ZIP")?;
+            String::from_utf8_lossy(b.get(name_start..name_end).ok_or("bad ZIP")?).into_owned();
+        p = name_end
+            .checked_add(xl)
+            .and_then(|x| x.checked_add(cl))
+            .ok_or("bad ZIP")?;
+        if !b.get(lh..).is_some_and(|s| s.starts_with(b"PK\x03\x04")) {
+            return Err("bad ZIP local header".into());
+        }
+        let lnl = u16_at(lh.checked_add(26).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let lxl = u16_at(lh.checked_add(28).ok_or("bad ZIP")?).ok_or("bad ZIP")?;
+        let data_at = lh
+            .checked_add(30)
+            .and_then(|x| x.checked_add(lnl))
+            .and_then(|x| x.checked_add(lxl))
+            .ok_or("bad ZIP")?;
+        let data_end = data_at.checked_add(csize).ok_or("truncated ZIP")?;
+        let raw = b.get(data_at..data_end).ok_or("truncated ZIP")?;
+        let rem = MAX_ZIP_BYTES.saturating_sub(total);
         let data = match method {
-            0 => raw.to_vec(),
+            0 => {
+                if raw.len() > rem {
+                    return Err("ZIP payload too large".into());
+                }
+                raw.to_vec()
+            }
             8 => {
                 let mut v = Vec::new();
                 flate2::read::DeflateDecoder::new(raw)
+                    .take(rem as u64 + 1)
                     .read_to_end(&mut v)
                     .map_err(|e| format!("ZIP inflate: {e}"))?;
+                if v.len() > rem {
+                    return Err("ZIP payload too large".into());
+                }
                 v
             }
             m => return Err(format!("unsupported ZIP compression {m}")),
         };
+        total += data.len();
         out.push((name, data));
     }
     Ok(out)

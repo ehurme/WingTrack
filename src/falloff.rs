@@ -178,10 +178,10 @@ pub fn detect(tr: &Track, p: &Params) -> Option<FallOff> {
     // A fall-off flag computed upstream (SigfoxTagPrep → Movebank) decides, including
     // "never fell off"; set-aside fixes count so a second run doesn't cut further.
     let flag = |f: &crate::model::Fix| {
-        f.extra
-            .iter()
-            .find(|e| e.0 == "tag_fell_off")
-            .map(|e| e.1.eq_ignore_ascii_case("true"))
+        f.extra.iter().find(|e| e.0 == "tag_fell_off").map(|e| {
+            let v = e.1.trim();
+            v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("t") || v == "1"
+        })
     };
     if p.use_file_flag
         && tr

@@ -111,6 +111,9 @@ impl Firmware for MovebankSigfox {
         let c_min3 = t.col(&["min_3h_pressure", "minimum_pressure", "min_pressure"]);
         let c_seq = t.col(&["sequence_number"]);
         let c_lqi = t.col(&["sigfox_lqi", "sigfox_link_quality"]);
+        let c_vis = t.col(&["visible"]);
+        let c_outlier = t.col(&["manually_marked_outlier", "algorithm_marked_outlier"]);
+        let wcols = WeatherCols::new(t);
 
         let tinyfox = c_tf_total.is_some() || c_tf_pmin.is_some();
         let default_tag = if tinyfox { "TinyFox" } else { "Sigfox" };
@@ -120,6 +123,11 @@ impl Firmware for MovebankSigfox {
         let mut skipped = 0;
 
         for row in &t.rows {
+            if t.get(row, c_vis).eq_ignore_ascii_case("false")
+                || t.get(row, c_outlier).eq_ignore_ascii_case("true")
+            {
+                continue;
+            }
             let Some(ts) = row_time(t, row, c_ts, c_start, c_end) else {
                 skipped += 1;
                 continue;
@@ -171,7 +179,12 @@ impl Firmware for MovebankSigfox {
             push_sensor(tr, ts, SensorKind::Activity, t.num(row, c_tf_act));
 
             match (lat, lon) {
-                (Some(la), Some(lo)) if !(la == 0.0 && lo == 0.0) && !sensor.contains("accel") => {
+                (Some(la), Some(lo))
+                    if la.abs() <= 90.0
+                        && lo.abs() <= 180.0
+                        && !(la == 0.0 && lo == 0.0)
+                        && !sensor.contains("accel") =>
+                {
                     let mut f = Fix::new(ts, la, lo, LocationSource::SigfoxAtlas);
                     f.error_m = t.num(row, c_rad).map(|v| v as f32);
                     if let Some(p) = t.num(row, c_tf_pmin) {
@@ -203,7 +216,7 @@ impl Firmware for MovebankSigfox {
                     if let Some(q) = t.num(row, c_lqi) {
                         f.extra.push(("lqi".into(), format!("{q}")));
                     }
-                    import_weather(t, row, &mut f);
+                    wcols.apply(t, row, &mut f);
                     tr.fixes.push(f);
                 }
                 _ => {}
@@ -213,6 +226,9 @@ impl Firmware for MovebankSigfox {
         let mut tracks = b.finish();
         for tr in &mut tracks {
             tr.fixes.sort_by_key(|f| f.t);
+            tr.fixes.dedup_by(|a, b| {
+                a.t == b.t && (a.lat - b.lat).abs() < 1e-9 && (a.lon - b.lon).abs() < 1e-9
+            });
             if tr.tag == "TinyFox" {
                 let mut prev: Option<f32> = None;
                 for f in &mut tr.fixes {
@@ -287,9 +303,11 @@ impl Firmware for MovebankGps {
         ]);
         let c_sats = t.col(&["gps_satellite_count"]);
         let c_temp = t.col(&["external_temperature", "eobs_temperature", "temperature"]);
-        let c_baro = t.col(&["barometric_pressure", "barometric_height"]);
+        let c_baro_p = t.col(&["barometric_pressure"]);
+        let c_baro_h = t.col(&["barometric_height"]);
         let c_vis = t.col(&["visible"]);
         let c_outlier = t.col(&["manually_marked_outlier", "algorithm_marked_outlier"]);
+        let wcols = WeatherCols::new(t);
 
         let fallback = file_stem(&t.name);
         let mut b = TrackBuilder::new("GPS");
@@ -309,6 +327,9 @@ impl Firmware for MovebankGps {
             ) else {
                 continue;
             };
+            if la.abs() > 90.0 || lo.abs() > 180.0 || (la == 0.0 && lo == 0.0) {
+                continue;
+            }
             let id = id_of(t, row, c_ind, c_tag, &fallback);
             let tr = b.track(&id);
             if tr.species.is_none() {
@@ -322,10 +343,15 @@ impl Firmware for MovebankGps {
                 f.alt_m = Some(a as f32);
                 f.alt_source = Some(AltitudeSource::Gps);
             }
-            if let Some(p) = t.num(row, c_baro)
+            if let Some(p) = t.num(row, c_baro_p)
                 && f.alt_m.is_none()
             {
                 set_pressure_alt(&mut f, p, AltitudeSource::PressureInstant);
+            } else if let Some(h) = t.num(row, c_baro_h)
+                && f.alt_m.is_none()
+            {
+                f.alt_m = Some(h as f32);
+                f.alt_source = Some(AltitudeSource::PressureInstant);
             }
             f.reported_speed_ms = t.num(row, c_speed).map(|v| v as f32);
             f.reported_heading = t.num(row, c_head).map(|v| v as f32);
@@ -338,7 +364,7 @@ impl Firmware for MovebankGps {
             if let Some(s) = t.num(row, c_sats) {
                 f.extra.push(("gps_satellite_count".into(), format!("{s}")));
             }
-            import_weather(t, row, &mut f);
+            wcols.apply(t, row, &mut f);
             tr.fixes.push(f);
         }
         if dropped > 0 {

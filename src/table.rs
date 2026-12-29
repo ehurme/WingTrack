@@ -57,11 +57,14 @@ fn sniff_delimiter(text: &str) -> u8 {
         n
     };
     let cands = [(b',', count(',')), (b';', count(';')), (b'\t', count('\t'))];
+    // Prefer `,` > `;` > `\t` on ties (e.g. when no candidate delimiter appears).
     cands
         .iter()
-        .max_by_key(|c| c.1)
-        .map(|c| c.0)
-        .unwrap_or(b',')
+        .fold(
+            (b',', 0usize),
+            |best, &c| if c.1 > best.1 { c } else { best },
+        )
+        .0
 }
 
 /// Re-join header names that were split on a delimiter inside parentheses — e.g. an unquoted
@@ -121,6 +124,8 @@ impl Table {
     }
 
     pub fn from_str(name: &str, text: &str) -> Result<Table, String> {
+        // Skip leading blank lines so `sniff_delimiter` and `csv::Reader` see the same header.
+        let text = text.trim_start_matches(['\r', '\n']);
         let delim = sniff_delimiter(text);
         let mut rdr = csv::ReaderBuilder::new()
             .delimiter(delim)
@@ -211,18 +216,37 @@ pub fn parse_num(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Plausible unix epoch bounds (years 0001..9999 UTC) so numeric timestamps can't overflow
+/// `chrono` or date arithmetic downstream.
+const MIN_EPOCH_S: f64 = -62_135_596_800.0;
+const MAX_EPOCH_S: f64 = 253_402_300_799.0;
+
+fn parse_numeric_epoch_ms(s: &str) -> Option<i64> {
+    let v = s.parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    if v > 1e11 && v <= MAX_EPOCH_S * 1000.0 {
+        return Some(v.round() as i64);
+    }
+    if v > 1e8 && v <= MAX_EPOCH_S {
+        return Some((v * 1000.0).round() as i64);
+    }
+    None
+}
+
 /// [`parse_time`] with millisecond precision (ACC bursts): unix ms (UTC).
 pub fn parse_time_ms(s: &str) -> Option<i64> {
     let s = s.trim().trim_matches('"');
-    if let Ok(v) = s.parse::<f64>() {
-        if v > 1e11 {
-            return Some(v as i64);
-        }
-        if v > 1e8 {
-            return Some((v * 1000.0).round() as i64);
-        }
+    if let Some(ms) = parse_numeric_epoch_ms(s) {
+        return Some(ms);
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc).timestamp_millis());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z")
+        .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%z"))
+    {
         return Some(dt.with_timezone(&Utc).timestamp_millis());
     }
     let cleaned = s
@@ -258,15 +282,25 @@ pub fn parse_time(s: &str) -> Option<i64> {
         return None;
     }
     // Pure numbers: unix seconds or milliseconds.
-    if let Ok(v) = s.parse::<f64>() {
-        if v > 1e11 {
+    if let Ok(v) = s.parse::<f64>()
+        && v.is_finite()
+    {
+        if v > 1e11 && v <= MAX_EPOCH_S * 1000.0 {
             return Some((v / 1000.0) as i64);
         }
-        if v > 1e8 {
+        if v > 1e8 && v <= MAX_EPOCH_S {
+            return Some(v as i64);
+        }
+        if (MIN_EPOCH_S..=-1e8).contains(&v) {
             return Some(v as i64);
         }
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc).timestamp());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z")
+        .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%z"))
+    {
         return Some(dt.with_timezone(&Utc).timestamp());
     }
     // Strip a trailing " UTC" / "Z" / " GMT".
@@ -278,16 +312,17 @@ pub fn parse_time(s: &str) -> Option<i64> {
     const FORMATS: &[&str] = &[
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M",
-        "%d.%m.%Y, %H:%M:%S", // Wildcloud: "14.06.2025, 17:56:24"
-        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y, %H:%M:%S%.f", // Wildcloud: "14.06.2025, 17:56:24"
+        "%d.%m.%Y %H:%M:%S%.f",
         "%d.%m.%Y, %H:%M",
         "%d.%m.%Y %H:%M",
         "%Y/%m/%d %H:%M:%S%.f",
         "%Y/%m/%d %H:%M",
-        "%m/%d/%Y %H:%M:%S",
+        "%m/%d/%Y %H:%M:%S%.f",
         "%m/%d/%Y %H:%M",
-        "%d/%m/%Y %H:%M:%S",
-        "%Y-%m-%d_%H:%M:%S", // CTT "GPS_YYYY-MM-DD_HH:MM:SS"
+        "%d/%m/%Y %H:%M:%S%.f",
+        "%d/%m/%Y %H:%M",
+        "%Y-%m-%d_%H:%M:%S%.f", // CTT "GPS_YYYY-MM-DD_HH:MM:SS"
         "%Y%m%d %H%M%S",
     ];
     for f in FORMATS {
@@ -295,7 +330,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
             return Some(dt.and_utc().timestamp());
         }
     }
-    for f in ["%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y"] {
+    for f in ["%Y-%m-%d", "%d.%m.%Y", "%m/%d/%Y", "%d/%m/%Y"] {
         if let Ok(d) = NaiveDate::parse_from_str(&cleaned, f) {
             return d.and_hms_opt(12, 0, 0).map(|dt| dt.and_utc().timestamp());
         }
@@ -342,6 +377,9 @@ mod tests {
         assert_eq!(parse_time("2025-06-14T17:56:24Z"), Some(t));
         assert_eq!(parse_time("1749923784"), Some(t));
         assert_eq!(parse_time("2025-06-14_17:56:24"), Some(t));
+        assert_eq!(parse_time("inf"), None);
+        assert_eq!(parse_time("1e30"), None);
+        assert_eq!(parse_time_ms("inf"), None);
     }
 
     #[test]

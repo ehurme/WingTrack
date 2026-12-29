@@ -287,14 +287,15 @@ pub fn contour(g: &Grid, level: f32) -> Vec<[(f64, f64); 2]> {
             match pts.len() {
                 2 => out.push([pts[0], pts[1]]),
                 4 => {
-                    // saddle: pair by the cell mean
+                    // saddle: pair by the cell mean — when the centre matches corners 0 & 2,
+                    // corners 1 & 3 are isolated via edges (0,1) and (2,3).
                     let mean = (c[0] + c[1] + c[2] + c[3]) / 4.0;
                     if (mean < level) == (c[0] < level) {
-                        out.push([pts[0], pts[3]]);
-                        out.push([pts[1], pts[2]]);
-                    } else {
                         out.push([pts[0], pts[1]]);
                         out.push([pts[2], pts[3]]);
+                    } else {
+                        out.push([pts[0], pts[3]]);
+                        out.push([pts[1], pts[2]]);
                     }
                 }
                 _ => {}
@@ -355,13 +356,16 @@ pub fn centres(p: &Grid, wind: Option<&Grid>) -> Vec<Centre> {
                     if da == R && db == R {
                         continue;
                     }
-                    let w = p.at(a + da - R, b + db - R);
+                    let (na, nb) = (a + da - R, b + db - R);
+                    let w = p.at(na, nb);
                     if !w.is_finite() {
                         complete = false;
                         continue;
                     }
-                    is_min &= v < w;
-                    is_max &= v > w;
+                    // Break exact ties lexicographically so flat centres emit one mark.
+                    let earlier = (na, nb) < (a, b);
+                    is_min &= if earlier { v < w } else { v <= w };
+                    is_max &= if earlier { v > w } else { v >= w };
                     if da == 0 || db == 0 || da == 2 * R || db == 2 * R {
                         ring.push(w);
                     }
@@ -374,19 +378,29 @@ pub fn centres(p: &Grid, wind: Option<&Grid>) -> Vec<Centre> {
             if (mean - v).abs() < 1.0 {
                 continue; // too shallow to be a system
             }
-            let max_wind = wind.and_then(|w| {
-                let r3 = 3;
-                let mut m = f32::NEG_INFINITY;
-                for da in a.saturating_sub(r3)..=(a + r3).min(w.ni - 1) {
-                    for db in b.saturating_sub(r3)..=(b + r3).min(w.nj - 1) {
-                        let x = w.at(da, db);
-                        if x.is_finite() {
-                            m = m.max(x);
+            let max_wind = wind
+                .filter(|w| {
+                    w.ni > 0
+                        && w.nj > 0
+                        && w.i0 == p.i0
+                        && w.j0 == p.j0
+                        && w.step == p.step
+                        && w.ni == p.ni
+                        && w.nj == p.nj
+                })
+                .and_then(|w| {
+                    let r3 = 3;
+                    let mut m = f32::NEG_INFINITY;
+                    for da in a.saturating_sub(r3)..=(a + r3).min(w.ni - 1) {
+                        for db in b.saturating_sub(r3)..=(b + r3).min(w.nj - 1) {
+                            let x = w.at(da, db);
+                            if x.is_finite() {
+                                m = m.max(x);
+                            }
                         }
                     }
-                }
-                m.is_finite().then_some(m)
-            });
+                    m.is_finite().then_some(m)
+                });
             let (lat, lon) = p.latlon(a as f64, b as f64);
             out.push(Centre {
                 lat,
@@ -448,5 +462,30 @@ mod tests {
         assert!(FieldVar::Precip.color(0.0, 0.0) == Color32::TRANSPARENT);
         // fix cells off the lattice are ignored
         assert!(grid(&WeatherStore::default(), t, 4, |v| FieldVar::Temp.value(v)).is_none());
+    }
+
+    #[test]
+    fn contour_saddle_isolates_minority_corners() {
+        // c = [0, 10, 0, 10] with level = 6, mean = 5 (< 6): centre matches low corners 0 & 2,
+        // so high corners 1=(0,1) and 3=(1,0) must be isolated by connecting edges (0-1, 1-2)
+        // and (2-3, 3-0), i.e., segments strictly inside each high corner's quadrant.
+        let g = Grid {
+            i0: 0,
+            j0: 0,
+            step: 4,
+            ni: 2,
+            nj: 2,
+            v: vec![0.0, 10.0, 10.0, 0.0],
+        };
+        let segs = contour(&g, 6.0);
+        assert_eq!(segs.len(), 2);
+        for [a, b] in segs {
+            // Each segment must cut off one corner (short distance < 0.6°), not span the cell.
+            let d = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+            assert!(
+                d < 0.6,
+                "saddle segment cut across low interior: {a:?}-{b:?}"
+            );
+        }
     }
 }

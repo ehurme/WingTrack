@@ -144,13 +144,34 @@ impl Default for ProfileStore {
 }
 
 fn lerp(a: f32, b: f32, w: f32) -> f32 {
-    a + (b - a) * w
+    if w == 0.0 {
+        a
+    } else if w == 1.0 {
+        b
+    } else if a.is_finite() && b.is_finite() {
+        a + (b - a) * w
+    } else if w <= 0.5 && a.is_finite() {
+        a
+    } else if w > 0.5 && b.is_finite() {
+        b
+    } else {
+        f32::NAN
+    }
 }
 
 fn lerp_lv(a: &LevelVal, b: &LevelVal, w: f32) -> LevelVal {
+    let (u, v) = if a.ok() && b.ok() {
+        (lerp(a.u, b.u, w), lerp(a.v, b.v, w))
+    } else if w == 0.0 && a.ok() {
+        (a.u, a.v)
+    } else if w == 1.0 && b.ok() {
+        (b.u, b.v)
+    } else {
+        (f32::NAN, f32::NAN)
+    };
     LevelVal {
-        u: lerp(a.u, b.u, w),
-        v: lerp(a.v, b.v, w),
+        u,
+        v,
         z: lerp(a.z, b.z, w),
         t: lerp(a.t, b.t, w),
     }
@@ -201,11 +222,7 @@ impl ProfileStore {
         };
         let w = ((t - ta) as f32 / (tb - ta) as f32).clamp(0.0, 1.0);
         Some(Profile {
-            sp: if a.sp.is_finite() && b.sp.is_finite() {
-                lerp(a.sp, b.sp, w)
-            } else {
-                a.sp
-            },
+            sp: lerp(a.sp, b.sp, w),
             lv: a
                 .lv
                 .iter()
@@ -216,7 +233,7 @@ impl ProfileStore {
     }
 
     /// Profile at a location: the exact cell if downloaded, otherwise bilinear interpolation
-    /// between the surrounding regional-field nodes (missing corners are skipped).
+    /// between the surrounding regional-field nodes (missing corners / levels are skipped).
     pub fn sample(&self, lat: f64, lon: f64, t: i64) -> Option<Profile> {
         if let Some(p) = self.sample_cell(cell_of(lat, lon), t) {
             return Some(p);
@@ -226,7 +243,12 @@ impl ProfileStore {
         let fj = lon / GRID / s as f64;
         let (i0, j0) = (fi.floor() as i32, fj.floor() as i32);
         let (wi, wj) = ((fi - i0 as f64) as f32, (fj - j0 as f64) as f32);
-        let mut acc: Option<(Profile, f32)> = None;
+        let nl = self.levels.len();
+        let mut any = false;
+        let (mut sp_s, mut sp_w) = (0.0f32, 0.0f32);
+        let mut uv_s = vec![(0.0f32, 0.0f32, 0.0f32); nl];
+        let mut z_s = vec![(0.0f32, 0.0f32); nl];
+        let mut t_s = vec![(0.0f32, 0.0f32); nl];
         for (di, dj, w) in [
             (0, 0, (1.0 - wi) * (1.0 - wj)),
             (1, 0, wi * (1.0 - wj)),
@@ -239,39 +261,58 @@ impl ProfileStore {
             let Some(p) = self.sample_cell(((i0 + di) * s, (j0 + dj) * s), t) else {
                 continue;
             };
-            match &mut acc {
-                None => {
-                    let mut q = p.clone();
-                    for l in &mut q.lv {
-                        l.u *= w;
-                        l.v *= w;
-                        l.z *= w;
-                        l.t *= w;
-                    }
-                    q.sp *= w;
-                    acc = Some((q, w));
+            any = true;
+            if p.sp.is_finite() {
+                sp_s += p.sp * w;
+                sp_w += w;
+            }
+            for (i, l) in p.lv.iter().enumerate().take(nl) {
+                if l.ok() {
+                    uv_s[i].0 += l.u * w;
+                    uv_s[i].1 += l.v * w;
+                    uv_s[i].2 += w;
                 }
-                Some((q, wsum)) => {
-                    for (a, b) in q.lv.iter_mut().zip(&p.lv) {
-                        a.u += b.u * w;
-                        a.v += b.v * w;
-                        a.z += b.z * w;
-                        a.t += b.t * w;
-                    }
-                    q.sp += p.sp * w;
-                    *wsum += w;
+                if l.z.is_finite() {
+                    z_s[i].0 += l.z * w;
+                    z_s[i].1 += w;
+                }
+                if l.t.is_finite() {
+                    t_s[i].0 += l.t * w;
+                    t_s[i].1 += w;
                 }
             }
         }
-        let (mut q, wsum) = acc?;
-        for l in &mut q.lv {
-            l.u /= wsum;
-            l.v /= wsum;
-            l.z /= wsum;
-            l.t /= wsum;
+        if !any {
+            return None;
         }
-        q.sp /= wsum;
-        Some(q)
+        let lv = (0..nl)
+            .map(|i| LevelVal {
+                u: if uv_s[i].2 > 0.0 {
+                    uv_s[i].0 / uv_s[i].2
+                } else {
+                    f32::NAN
+                },
+                v: if uv_s[i].2 > 0.0 {
+                    uv_s[i].1 / uv_s[i].2
+                } else {
+                    f32::NAN
+                },
+                z: if z_s[i].1 > 0.0 {
+                    z_s[i].0 / z_s[i].1
+                } else {
+                    f32::NAN
+                },
+                t: if t_s[i].1 > 0.0 {
+                    t_s[i].0 / t_s[i].1
+                } else {
+                    f32::NAN
+                },
+            })
+            .collect();
+        Some(Profile {
+            sp: if sp_w > 0.0 { sp_s / sp_w } else { f32::NAN },
+            lv,
+        })
     }
 
     /// Is level `i` above the ground in this profile?
@@ -335,11 +376,17 @@ impl ProfileStore {
 
     /// Pressure (hPa) at height `h` m ASL, inverting the geopotential-height profile.
     pub fn pressure_of_height(&self, prof: &Profile, h: f32) -> Option<f32> {
+        if !h.is_finite() {
+            return None;
+        }
         let valid: Vec<usize> = (0..self.levels.len())
             .filter(|&i| prof.lv[i].z.is_finite())
             .collect();
         let (&first, &last) = (valid.first()?, valid.last()?);
-        let inv_isa = |h: f32| (1013.25 * (1.0 - h as f64 / 44330.0).powf(5.255)) as f32;
+        let inv_isa = |h: f32| {
+            let base = (1.0 - h as f64 / 44330.0).clamp(1e-6, 2.0);
+            (1013.25 * base.powf(5.255)) as f32
+        };
         let isa = |p: f32| geo::pressure_to_altitude_m(p as f64, 1013.25) as f32;
         if h <= prof.lv[first].z {
             return Some(inv_isa(isa(self.levels[first]) - (prof.lv[first].z - h)));
@@ -384,13 +431,14 @@ impl ProfileStore {
     /// Regional field nodes (every `node_step` cells) covering a lat/lon box.
     pub fn field_nodes(&self, s: f64, n: f64, w: f64, e: f64) -> Vec<CellKey> {
         let st = self.node_step.max(1);
-        let k0 = cell_of(s, w);
-        let k1 = cell_of(n, e);
+        let k0 = cell_of(s.clamp(-90.0, 90.0), w.clamp(-180.0, 180.0));
+        let k1 = cell_of(n.clamp(-90.0, 90.0), e.clamp(-180.0, 180.0));
+        let (max_lat, max_lon) = ((90.0 / GRID) as i32, (180.0 / GRID) as i32);
         let mut out = Vec::new();
-        let mut i = k0.0.div_euclid(st) * st;
-        while i <= k1.0 + st {
-            let mut j = k0.1.div_euclid(st) * st;
-            while j <= k1.1 + st {
+        let mut i = (k0.0.div_euclid(st) * st).max(-max_lat);
+        while i <= (k1.0 + st).min(max_lat) {
+            let mut j = (k0.1.div_euclid(st) * st).max(-max_lon);
+            while j <= (k1.1 + st).min(max_lon) {
                 out.push((i, j));
                 j += st;
             }
@@ -450,12 +498,12 @@ impl ProfileStore {
         let mut n_ok = 0;
         for (k, item) in req.cells.iter().zip(items) {
             let hourly = item.get("hourly").ok_or("response without 'hourly'")?;
-            let times: Vec<i64> = hourly
+            let times: Vec<Option<i64>> = hourly
                 .get("time")
                 .and_then(|t| t.as_array())
                 .ok_or("response without hourly.time")?
                 .iter()
-                .filter_map(|v| v.as_i64())
+                .map(|v| v.as_i64())
                 .collect();
             let n = times.len();
             let sp = col(hourly, "surface_pressure", n);
@@ -474,29 +522,34 @@ impl ProfileStore {
                 .collect();
             let series = self.cells.entry(*k).or_default();
             for (i, &t) in times.iter().enumerate() {
+                let Some(t) = t else { continue };
                 let lv: Vec<LevelVal> = per_level
                     .iter()
                     .map(|c| {
-                        let (ws, wd) = (c[0][i], c[1][i]);
+                        let ws = c[0].get(i).copied().unwrap_or(f32::NAN);
+                        let wd = c[1].get(i).copied().unwrap_or(f32::NAN);
+                        let z = c[2].get(i).copied().unwrap_or(f32::NAN);
+                        let tt = c[3].get(i).copied().unwrap_or(f32::NAN);
                         if ws.is_finite() && wd.is_finite() {
                             let (u, v) = geo::wind_uv(ws as f64, wd as f64);
                             LevelVal {
                                 u: u as f32,
                                 v: v as f32,
-                                z: c[2][i],
-                                t: c[3][i],
+                                z,
+                                t: tt,
                             }
                         } else {
                             LevelVal {
-                                z: c[2][i],
-                                t: c[3][i],
+                                z,
+                                t: tt,
                                 ..LevelVal::NAN
                             }
                         }
                     })
                     .collect();
                 if lv.iter().any(|l| l.ok()) {
-                    series.insert(t, Profile { sp: sp[i], lv });
+                    let spi = sp.get(i).copied().unwrap_or(f32::NAN);
+                    series.insert(t, Profile { sp: spi, lv });
                     n_ok += 1;
                 }
             }
@@ -580,7 +633,11 @@ impl ProfileStore {
                 continue;
             };
             let lev = if lev > 2000.0 { lev / 100.0 } else { lev }; // Pa → hPa
-            let lo = if lo > 180.0 { lo - 360.0 } else { lo };
+            if la.abs() > 90.0 || lo.abs() > 360.0 || !(1.0..=1200.0).contains(&lev) {
+                bad += 1;
+                continue;
+            }
+            let lo = ((lo + 180.0).rem_euclid(360.0)) - 180.0;
             let z = c_gh
                 .and_then(|c| parse_num(get(c)))
                 .or_else(|| c_z.and_then(|c| parse_num(get(c))).map(|z| z / G0 as f64))
@@ -666,13 +723,23 @@ fn detect_step(keys: &HashSet<CellKey>) -> i32 {
     step.max(1)
 }
 
+/// Upper bound on decompressed ERA5 wind cube CSV (guards against gzip bombs).
+const MAX_CUBE_BYTES: usize = 512 * 1024 * 1024;
+
 fn decompress(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         use std::io::Read;
         let mut out = Vec::new();
         flate2::read::MultiGzDecoder::new(bytes)
+            .take(MAX_CUBE_BYTES as u64 + 1)
             .read_to_end(&mut out)
             .map_err(|e| format!("gzip: {e}"))?;
+        if out.len() > MAX_CUBE_BYTES {
+            return Err(format!(
+                "wind cube exceeds {} MB decompressed limit",
+                MAX_CUBE_BYTES / (1024 * 1024)
+            ));
+        }
         Ok(out)
     } else {
         Ok(bytes.to_vec())
@@ -952,7 +1019,10 @@ pub fn curtain(
         best_z: Vec::new(),
         ground_z: Vec::new(),
     };
-    let mut t = (t0 / 3600) * 3600 + step / 2;
+    let mut t = t0.div_euclid(3600) * 3600 + step / 2;
+    if t > t1 {
+        t = (t0 + t1) / 2;
+    }
     while t <= t1 {
         let Some((la, lo, idx)) = tr.position_at(t as f64) else {
             t += step;

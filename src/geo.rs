@@ -7,7 +7,7 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dp = p2 - p1;
     let dl = (lon2 - lon1).to_radians();
     let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
-    2.0 * EARTH_R * a.sqrt().asin()
+    2.0 * EARTH_R * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 /// Initial great-circle bearing, degrees clockwise from north, 0..360.
@@ -25,14 +25,21 @@ pub fn interpolate(lat1: f64, lon1: f64, lat2: f64, lon2: f64, w: f64) -> (f64, 
     if d < 1e-9 {
         return (lat1, lon1);
     }
+    let sd = d.sin();
+    if sd.abs() < 1e-12 {
+        // Antipodal points: fall back to linear interpolation in lat/lon.
+        let dl = ((lon2 - lon1 + 540.0).rem_euclid(360.0)) - 180.0;
+        let lon = ((lon1 + dl * w + 540.0).rem_euclid(360.0)) - 180.0;
+        return (lat1 + (lat2 - lat1) * w, lon);
+    }
     let (p1, l1, p2, l2) = (
         lat1.to_radians(),
         lon1.to_radians(),
         lat2.to_radians(),
         lon2.to_radians(),
     );
-    let a = ((1.0 - w) * d).sin() / d.sin();
-    let b = (w * d).sin() / d.sin();
+    let a = ((1.0 - w) * d).sin() / sd;
+    let b = (w * d).sin() / sd;
     let x = a * p1.cos() * l1.cos() + b * p2.cos() * l2.cos();
     let y = a * p1.cos() * l1.sin() + b * p2.cos() * l2.sin();
     let z = a * p1.sin() + b * p2.sin();
@@ -46,9 +53,14 @@ pub fn interpolate(lat1: f64, lon1: f64, lat2: f64, lon2: f64, w: f64) -> (f64, 
 pub fn destination(lat: f64, lon: f64, bearing: f64, dist_m: f64) -> (f64, f64) {
     let d = dist_m / EARTH_R;
     let (p1, l1, th) = (lat.to_radians(), lon.to_radians(), bearing.to_radians());
-    let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * th.cos()).asin();
+    let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * th.cos())
+        .clamp(-1.0, 1.0)
+        .asin();
     let l2 = l1 + (th.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * p2.sin());
-    (p2.to_degrees(), ((l2.to_degrees() + 540.0) % 360.0) - 180.0)
+    (
+        p2.to_degrees(),
+        ((l2.to_degrees() + 540.0).rem_euclid(360.0)) - 180.0,
+    )
 }
 
 /// Solar elevation angle (degrees) — NOAA approximation, good to ~0.5°.
@@ -96,6 +108,9 @@ pub fn is_night(t_unix: i64, lat: f64, lon: f64) -> bool {
 /// ISA hypsometric altitude (m) from pressure (hPa), with reference sea-level pressure p0.
 /// Same formula as `SigfoxTagPrep::pressure_to_altitude_m()`.
 pub fn pressure_to_altitude_m(p_hpa: f64, p0_hpa: f64) -> f64 {
+    if !(p_hpa.is_finite() && p0_hpa.is_finite() && p_hpa > 0.0 && p0_hpa > 0.0) {
+        return f64::NAN;
+    }
     44330.0 * (1.0 - (p_hpa / p0_hpa).powf(1.0 / 5.255))
 }
 

@@ -10,7 +10,15 @@ fn o<T: std::fmt::Display>(v: Option<T>) -> String {
 }
 
 fn f2(v: Option<f32>) -> String {
-    v.map(|x| format!("{x:.2}")).unwrap_or_default()
+    v.filter(|x| x.is_finite())
+        .map(|x| format!("{x:.2}"))
+        .unwrap_or_default()
+}
+
+fn fo(v: Option<f32>) -> String {
+    v.filter(|x| x.is_finite())
+        .map(|x| x.to_string())
+        .unwrap_or_default()
 }
 
 pub fn to_csv<'a>(tracks: impl IntoIterator<Item = &'a Track> + Clone) -> String {
@@ -89,6 +97,11 @@ pub fn to_csv<'a>(tracks: impl IntoIterator<Item = &'a Track> + Clone) -> String
     .iter()
     .map(|s| s.to_string())
     .collect();
+    let built_in: std::collections::HashSet<&str> = header.iter().map(String::as_str).collect();
+    let extra_keys: Vec<String> = extra_keys
+        .into_iter()
+        .filter(|k| !built_in.contains(k.as_str()))
+        .collect();
     header.extend(extra_keys.iter().cloned());
     let _ = w.write_record(&header);
     for tr in tracks {
@@ -136,16 +149,16 @@ pub fn to_csv<'a>(tracks: impl IntoIterator<Item = &'a Track> + Clone) -> String
                 f2(wa.dew_point_2m),
                 f2(wa.cloud_cover_low),
                 f2(wa.cloud_base_m),
-                o(wa.flight.as_ref().map(|w| w.flight_pressure_hpa)),
+                fo(wa.flight.as_ref().map(|w| w.flight_pressure_hpa)),
                 f2(wa.flight.as_ref().and_then(|w| w.flight_height_m)),
-                o(wa.flight.as_ref().map(|w| w.matched_level_hpa)),
+                fo(wa.flight.as_ref().map(|w| w.matched_level_hpa)),
                 f2(wa.flight.as_ref().map(|w| w.u)),
                 f2(wa.flight.as_ref().map(|w| w.v)),
                 f2(wa.flight.as_ref().map(|w| w.wind_speed)),
                 f2(wa.flight.as_ref().and_then(|w| w.wind_support)),
                 f2(wa.flight.as_ref().and_then(|w| w.crosswind)),
                 f2(wa.flight.as_ref().and_then(|w| w.airspeed)),
-                o(wa.flight.as_ref().and_then(|w| w.best_level_hpa)),
+                fo(wa.flight.as_ref().and_then(|w| w.best_level_hpa)),
                 f2(wa.flight.as_ref().and_then(|w| w.best_level_height_m)),
                 f2(wa.flight.as_ref().and_then(|w| w.best_wind_support)),
                 o(wa.flight

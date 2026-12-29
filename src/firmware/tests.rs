@@ -269,3 +269,16 @@ node,V30B01,573B8D0E,2026-09-28T21:26:25.000Z,,,62,-95,\n";
     );
     assert_eq!(out.warnings.len(), 2);
 }
+
+#[test]
+fn movebank_gps_barometric_height_is_metres_not_hpa() {
+    let csv = "timestamp,location-lat,location-long,barometric-height,individual-local-identifier\n\
+               2024-09-20 12:00:00,47.5,9.0,500.0,bird1\n\
+               2024-09-20 12:10:00,999.0,9.0,500.0,bird1\n";
+    let t = Table::from_str("mb.csv", csv).unwrap();
+    let (out, id) = parse(&t, None).unwrap();
+    assert_eq!(id, "movebank-gps");
+    assert_eq!(out.tracks[0].fixes.len(), 1, "out-of-range lat dropped");
+    assert_eq!(out.tracks[0].fixes[0].alt_m, Some(500.0));
+    assert!(out.tracks[0].fixes[0].pressure_hpa.is_none());
+}

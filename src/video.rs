@@ -116,6 +116,7 @@ enum Inner {
     Ffmpeg {
         child: std::process::Child,
         stdin: std::process::ChildStdin,
+        stderr: std::thread::JoinHandle<Vec<u8>>,
     },
     Gif(gif::Encoder<GifOut>),
 }
@@ -165,7 +166,19 @@ impl Encoder {
                     .spawn()
                     .map_err(|e| format!("could not start ffmpeg: {e}"))?;
                 let stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
-                Ok(Inner::Ffmpeg { child, stdin })
+                let err_pipe = child.stderr.take().ok_or("ffmpeg stderr unavailable")?;
+                // Drain stderr concurrently so ffmpeg can never block on a full OS pipe buffer.
+                let stderr = std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+                    buf
+                });
+                Ok(Inner::Ffmpeg {
+                    child,
+                    stdin,
+                    stderr,
+                })
             }
             #[cfg(target_arch = "wasm32")]
             Format::Mp4 => Err("MP4 export needs the desktop app (ffmpeg)".into()),
@@ -215,15 +228,20 @@ impl Encoder {
         match self.inner {
             None => Err("no frames were captured".into()),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(Inner::Ffmpeg { child, stdin }) => {
+            Some(Inner::Ffmpeg {
+                mut child,
+                stdin,
+                stderr,
+            }) => {
                 drop(stdin);
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if out.status.success() {
+                let status = child.wait().map_err(|e| e.to_string())?;
+                let err_bytes = stderr.join().unwrap_or_default();
+                if status.success() {
                     Ok(Vec::new())
                 } else {
                     Err(format!(
                         "ffmpeg failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
+                        String::from_utf8_lossy(&err_bytes).trim()
                     ))
                 }
             }

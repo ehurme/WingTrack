@@ -19,6 +19,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -56,29 +57,38 @@ def main():
     ap.add_argument("--source", help="local IBTrACS CSV instead of downloading")
     a = ap.parse_args()
     fh, src = open_source(a.source)
-    rd = csv.reader(fh)
-    header = [h.strip() for h in next(rd)]
-    idx = {h: i for i, h in enumerate(header)}
-    missing = [k for k in ["SID", "ISO_TIME", "LAT", "LON"] if k not in idx]
-    if missing:
-        raise SystemExit(f"not an IBTrACS file (missing {missing})")
-    tt = idx.get("TRACK_TYPE")
     years = {}
     n = 0
-    for row in rd:
-        if len(row) < len(header):
-            continue
-        try:
-            float(row[idx["LAT"]])
-        except ValueError:
-            continue  # units row
-        if tt is not None and row[tt].strip().lower().startswith("spur"):
-            continue
-        y = row[idx["ISO_TIME"]][:4]
-        if not y.isdigit():
-            continue
-        years.setdefault(y, []).append([row[idx[k]].strip() if k in idx else "" for k in KEEP])
-        n += 1
+    try:
+        rd = csv.reader(fh)
+        header_row = next(rd, None)
+        if not header_row:
+            raise SystemExit("empty IBTrACS input")
+        header = [h.strip() for h in header_row]
+        idx = {h: i for i, h in enumerate(header)}
+        missing = [k for k in ["SID", "ISO_TIME", "LAT", "LON"] if k not in idx]
+        if missing:
+            raise SystemExit(f"not an IBTrACS file (missing {missing})")
+        tt = idx.get("TRACK_TYPE")
+        for row in rd:
+            if len(row) < len(header):
+                continue
+            try:
+                lat = float(row[idx["LAT"]])
+                lon = float(row[idx["LON"]])
+            except ValueError:
+                continue  # units row
+            if not (math.isfinite(lat) and math.isfinite(lon) and abs(lat) <= 90.0 and abs(lon) <= 360.0):
+                continue
+            if tt is not None and row[tt].strip().lower().startswith("spur"):
+                continue
+            y = row[idx["ISO_TIME"]][:4]
+            if not (len(y) == 4 and y.isascii() and y.isdigit()):
+                continue
+            years.setdefault(y, []).append([row[idx[k]].strip() if k in idx else "" for k in KEEP])
+            n += 1
+    finally:
+        fh.close()
     os.makedirs(a.out_dir, exist_ok=True)
     for y, rows in sorted(years.items()):
         with open(os.path.join(a.out_dir, f"{y}.csv"), "w", newline="", encoding="utf-8") as f:

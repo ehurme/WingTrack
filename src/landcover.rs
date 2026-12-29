@@ -60,13 +60,14 @@ pub fn worldcover_layer(year: u16) -> &'static str {
 pub fn getmap_url(base: &str, layer: &str, lat: f64, lon: f64, radius_m: f64, px: u32) -> String {
     let dlat = radius_m / 111_320.0;
     let dlon = radius_m / (111_320.0 * lat.to_radians().cos().max(0.01));
+    let w = (lon - dlon).clamp(-180.0, 180.0);
+    let s = (lat - dlat).clamp(-90.0, 90.0);
+    let e = (lon + dlon).clamp(-180.0, 180.0);
+    let n = (lat + dlat).clamp(-90.0, 90.0);
     let sep = if base.contains('?') { '&' } else { '?' };
+    let layer_enc = crate::share::pct_encode(layer);
     format!(
-        "{base}{sep}SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS={layer}&STYLES=&SRS=EPSG:4326&BBOX={:.6},{:.6},{:.6},{:.6}&WIDTH={px}&HEIGHT={px}&FORMAT=image/png&TRANSPARENT=true",
-        lon - dlon,
-        lat - dlat,
-        lon + dlon,
-        lat + dlat
+        "{base}{sep}SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS={layer_enc}&STYLES=&SRS=EPSG:4326&BBOX={w:.6},{s:.6},{e:.6},{n:.6}&WIDTH={px}&HEIGHT={px}&FORMAT=image/png&TRANSPARENT=true"
     )
 }
 
@@ -92,14 +93,29 @@ pub fn classify_rgb(c: [u8; 3]) -> u8 {
     if best.0 <= 45 * 45 { best.1 } else { 0 }
 }
 
+/// Maximum WMS PNG dimension accepted (guards against allocation bombs).
+const MAX_PNG_DIM: u32 = 2048;
+
 /// Decode a WMS PNG into class codes.
 pub fn decode(bytes: &[u8]) -> Result<Window, String> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut dec = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: 16 * 1024 * 1024,
+        },
+    );
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().map_err(|e| {
         let head = String::from_utf8_lossy(&bytes[..bytes.len().min(160)]).to_string();
         format!("not a PNG ({e}): {head}")
     })?;
+    let hdr = reader.info();
+    if hdr.width == 0 || hdr.height == 0 || hdr.width > MAX_PNG_DIM || hdr.height > MAX_PNG_DIM {
+        return Err(format!(
+            "WMS PNG dimensions {}×{} out of allowed range",
+            hdr.width, hdr.height
+        ));
+    }
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or("PNG too large")?];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let (w, h) = (info.width as usize, info.height as usize);
@@ -170,12 +186,23 @@ fn composition(win: &Window, radius_m: f64, r_m: f64) -> Option<[f64; NC]> {
         }
     }
     if n == 0.0 {
-        // tiny circle between pixel centres: nearest pixel
+        // tiny circle between pixel centres: nearest pixel (or centre 2×2 for even dimensions)
         if r_m < px * 2.0 {
-            let (x, y) = (win.w / 2, win.h / 2);
-            let i = class_index(*win.cls.get(y * win.w + x)?)?;
-            c[i] = 1.0;
-            return Some(c);
+            let (cx, cy) = (win.w / 2, win.h / 2);
+            if let Some(i) = win.cls.get(cy * win.w + cx).copied().and_then(class_index) {
+                c[i] = 1.0;
+                return Some(c);
+            }
+            for &(x, y) in &[
+                (cx.saturating_sub(1), cy),
+                (cx, cy.saturating_sub(1)),
+                (cx.saturating_sub(1), cy.saturating_sub(1)),
+            ] {
+                if let Some(i) = win.cls.get(y * win.w + x).copied().and_then(class_index) {
+                    c[i] = 1.0;
+                    return Some(c);
+                }
+            }
         }
         return None;
     }
@@ -277,22 +304,41 @@ pub fn selection(samples: &[Sample]) -> Vec<Ratio> {
 
 /// CSV of the selection ratios (one row per class).
 pub fn selection_csv(track: &str, radius_m: f64, n: usize, r: &[Ratio]) -> String {
-    let mut s = String::from(
-        "individual_local_identifier,class_code,class,used_prop,available_prop,selection_ratio,ci_low,ci_high,n_fixes,availability_radius_m\n",
-    );
+    let mut w = csv::Writer::from_writer(Vec::new());
+    let _ = w.write_record([
+        "individual_local_identifier",
+        "class_code",
+        "class",
+        "used_prop",
+        "available_prop",
+        "selection_ratio",
+        "ci_low",
+        "ci_high",
+        "n_fixes",
+        "availability_radius_m",
+    ]);
+    let fmt3 = |v: f64| {
+        if v.is_finite() {
+            format!("{v:.3}")
+        } else {
+            String::new()
+        }
+    };
     for x in r {
-        s.push_str(&format!(
-            "{track},{},{},{:.4},{:.4},{:.3},{:.3},{:.3},{n},{radius_m:.0}\n",
-            x.code,
-            class_name(x.code),
-            x.used,
-            x.avail,
-            x.w,
-            x.lo,
-            x.hi
-        ));
+        let _ = w.write_record([
+            track.to_string(),
+            x.code.to_string(),
+            class_name(x.code).to_string(),
+            format!("{:.4}", x.used),
+            format!("{:.4}", x.avail),
+            fmt3(x.w),
+            fmt3(x.lo),
+            fmt3(x.hi),
+            n.to_string(),
+            format!("{radius_m:.0}"),
+        ]);
     }
-    s
+    String::from_utf8(w.into_inner().unwrap_or_default()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -387,12 +433,15 @@ mod tests {
         let c = r.iter().find(|x| x.code == 40).unwrap();
         assert!((t.w - 3.0).abs() < 1e-9 && (c.w - 0.5).abs() < 1e-9);
         assert!(t.lo > 1.0 && c.hi < 1.0, "{t:?} {c:?}");
-        let csv = selection_csv("bat1", 1000.0, 100, &r);
+        let csv = selection_csv("bat,1", 1000.0, 100, &r);
         assert!(
             csv.lines()
                 .nth(1)
                 .unwrap()
-                .starts_with("bat1,10,Tree cover")
+                .starts_with("\"bat,1\",10,Tree cover")
         );
+        // WMS layer names are percent-encoded to prevent query parameter injection.
+        let inj = getmap_url(TERRASCOPE_WMS, "A&FORMAT=text/html", 48.0, 9.0, 1000.0, 64);
+        assert!(inj.contains("LAYERS=A%26FORMAT%3Dtext/html"));
     }
 }

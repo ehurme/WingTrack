@@ -17,6 +17,8 @@ pub const MAX_ZOOM: u8 = 11;
 pub(crate) const SIZE: usize = 256;
 /// Parallel downloads.
 const MAX_IN_FLIGHT: usize = 16;
+/// Upper bound on cached tiles (~256 KB each → ~128 MB max).
+const MAX_CACHED_TILES: usize = 512;
 
 type Key = (u8, u32, u32);
 
@@ -33,9 +35,18 @@ pub struct Terrain {
 
 /// Decode a Terrarium PNG to a 256×256 row-major grid of metres (sea clamped to 0).
 pub fn decode_terrarium(bytes: &[u8]) -> Option<Vec<f32>> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut dec = png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits {
+            bytes: 4 * 1024 * 1024,
+        },
+    );
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
+    let hdr = reader.info();
+    if hdr.width as usize != SIZE || hdr.height as usize != SIZE {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
@@ -62,6 +73,7 @@ pub fn decode_terrarium(bytes: &[u8]) -> Option<Vec<f32>> {
 pub(crate) fn tile_xy(lat: f64, lon: f64, z: u8) -> (f64, f64) {
     let n = (1u32 << z) as f64;
     let lat = lat.clamp(-85.05, 85.05).to_radians();
+    let lon = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
     (
         (lon + 180.0) / 360.0 * n,
         (1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n,
@@ -100,9 +112,10 @@ impl Sampler<'_> {
         // finest loaded tile at or above the wanted zoom
         for dz in 0..=self.zoom.min(8) {
             let z = self.zoom - dz;
+            let zmax = (1u32 << z) - 1;
             let s = (1u32 << dz) as f64;
             let (x, y) = (fx / s, fy / s);
-            let (kx, ky) = (x.floor() as u32, y.floor() as u32);
+            let (kx, ky) = ((x.floor() as u32).min(zmax), (y.floor() as u32).min(zmax));
             if let Some(Slot::Ready(g)) = self.tiles.get(&(z, kx, ky)) {
                 let px = (x - kx as f64) * SIZE as f64 - 0.5;
                 let py = (y - ky as f64) * SIZE as f64 - 0.5;
@@ -149,6 +162,14 @@ impl Terrain {
                     _ => Slot::Failed,
                 };
                 if let Ok(mut t) = tiles.lock() {
+                    if t.len() >= MAX_CACHED_TILES
+                        && let Some(evict) = t
+                            .iter()
+                            .find(|&(&k, v)| k != (z, x, y) && !matches!(v, Slot::Loading))
+                            .map(|(&k, _)| k)
+                    {
+                        t.remove(&evict);
+                    }
                     t.insert((z, x, y), slot);
                 }
                 ctx.request_repaint();

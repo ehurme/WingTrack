@@ -24,7 +24,7 @@ and the temperature profile (dry air; error typically < 20 m below 3 km).
 Examples
 --------
     # area and time span taken from a track file (Movebank / WingTrack export / any lat-lon-time CSV)
-    python era5_wind_cube.py --era5-dir //10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData \\
+    python era5_wind_cube.py --era5-dir /path/to/EnvData \\
         --tracks wingtrack_annotated.csv --step 0.5 --out nyctalus_2025_cube.csv.gz
 
     # explicit box and dates, all levels between 1000 and 500 hPa, 3-hourly
@@ -130,8 +130,13 @@ def bbox_from_tracks(path: Path, margin: float):
     ok = lat.notna() & lon.notna() & t.notna()
     if not ok.any():
         sys.exit(f"{path}: no valid rows")
-    bbox = (lat[ok].min() - margin, lat[ok].max() + margin, lon[ok].min() - margin, lon[ok].max() + margin)
-    return bbox, t[ok].min().tz_convert(None).floor("D"), t[ok].max().tz_convert(None).ceil("D")
+    bbox = (
+        max(-90.0, float(lat[ok].min()) - margin),
+        min(90.0, float(lat[ok].max()) + margin),
+        max(-180.0, float(lon[ok].min()) - margin),
+        min(180.0, float(lon[ok].max()) + margin),
+    )
+    return bbox, t[ok].min().tz_convert(None).floor("D"), t[ok].max().tz_convert(None).ceil("D") - pd.Timedelta(seconds=1)
 
 
 # --------------------------------------------------------------------------- heights
@@ -141,6 +146,8 @@ def hypsometric_heights(levels: np.ndarray, temp_k: np.ndarray, msl_hpa: np.ndar
     """Geopotential height (m) of each pressure level, integrating up from MSL.
 
     levels: (L,) hPa sorted high→low pressure; temp_k: (..., L); msl_hpa: (...)"""
+    if np.any(levels <= 0):
+        raise ValueError("pressure levels must be strictly positive")
     z = np.empty_like(temp_k)
     p_prev = msl_hpa
     z_prev = np.zeros_like(msl_hpa)
@@ -176,14 +183,26 @@ def main(argv=None):
     else:
         if not (a.start and a.end):
             ap.error("--bbox needs --start and --end")
-        bbox, t0, t1 = tuple(a.bbox), pd.Timestamp(a.start), pd.Timestamp(a.end) + pd.Timedelta(days=1)
+        bbox = tuple(a.bbox)
+        t0 = pd.Timestamp(a.start)
+        t1 = pd.Timestamp(a.end) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
     stride = max(1, int(round(a.step / 0.25)))
     plev_dir, sl_dir = a.era5_dir / "pressure_levels", a.era5_dir / "single_levels"
 
     if a.levels:
-        levels = sorted(set(a.levels), reverse=True)
+        levels = sorted({l for l in a.levels if l > 0}, reverse=True)
     else:
-        levels = sorted({int(p.name.split("_")[2].replace("hPa", "")) for p in plev_dir.glob("era5_wind_*hPa_*")}, reverse=True)
+        found = set()
+        for p in plev_dir.glob("era5_wind_*hPa_*"):
+            parts = p.name.split("_")
+            if len(parts) >= 3 and parts[2].endswith("hPa"):
+                try:
+                    lv = int(parts[2].removesuffix("hPa"))
+                    if lv > 0:
+                        found.add(lv)
+                except ValueError:
+                    continue
+        levels = sorted(found, reverse=True)
     if not levels:
         sys.exit(f"no pressure-level files in {plev_dir}")
     print(f"box S{bbox[0]:.2f} N{bbox[1]:.2f} W{bbox[2]:.2f} E{bbox[3]:.2f}, {t0:%Y-%m-%d} – {t1:%Y-%m-%d}, "
@@ -197,7 +216,11 @@ def main(argv=None):
             if f is None:
                 print(f"  missing {lev} hPa {year}-{month:02d} — skipped")
                 continue
-            ds = _subset(_open(f), bbox, t0, t1, stride, a.hours)
+            raw_ds = _open(f)
+            try:
+                ds = _subset(raw_ds, bbox, t0, t1, stride, a.hours).load()
+            finally:
+                raw_ds.close()
             if "level" in ds.dims:
                 ds = ds.squeeze("level", drop=True)
             ds = ds.drop_vars([v for v in ds.data_vars if v not in ("u", "v", "t", "z")]).expand_dims(level=[lev])
@@ -208,7 +231,11 @@ def main(argv=None):
         sf = _find(sl_dir, f"era5_single_{year}_{month:02d}")
         sp = msl = None
         if sf is not None:
-            sl = _subset(_open(sf), bbox, t0, t1, stride, a.hours)
+            raw_sl = _open(sf)
+            try:
+                sl = _subset(raw_sl, bbox, t0, t1, stride, a.hours).load()
+            finally:
+                raw_sl.close()
             sp = sl["sp"] / 100.0 if "sp" in sl else None
             msl = sl["msl"] / 100.0 if "msl" in sl else None
         if "z" in pl:

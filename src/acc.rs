@@ -93,22 +93,40 @@ impl AccSet {
 
 // ---------------------------------------------------------------- readers
 
+/// Upper bound on decompressed `.csv.gz` acceleration files (guards against gzip bombs).
+const MAX_ACC_BYTES: usize = 512 * 1024 * 1024;
+
 /// Decompress gzip (`.csv.gz` Movebank exports), at most `limit` bytes.
-fn gunzip(bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
+/// When `strict` is true, returns `Err` on corrupt gzip or if the payload exceeds `limit`.
+fn gunzip(bytes: &[u8], limit: usize, strict: bool) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     if !bytes.starts_with(&[0x1f, 0x8b]) {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::new();
-    let _ = flate2::read::MultiGzDecoder::new(bytes)
-        .take(limit as u64)
+    let cap = if strict {
+        (limit as u64).saturating_add(1)
+    } else {
+        limit as u64
+    };
+    let res = flate2::read::MultiGzDecoder::new(bytes)
+        .take(cap)
         .read_to_end(&mut out);
-    Some(out)
+    if strict {
+        res.map_err(|e| format!("corrupt gzip: {e}"))?;
+        if out.len() > limit {
+            return Err(format!(
+                "decompressed acceleration file exceeds {} MB limit",
+                limit / (1024 * 1024)
+            ));
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Does this file look like acceleration data (rather than locations)?
 pub fn sniff(name: &str, bytes: &[u8]) -> bool {
-    let unz = gunzip(bytes, 20_000);
+    let unz = gunzip(bytes, 20_000, false).ok().flatten();
     let bytes = unz.as_deref().unwrap_or(bytes);
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(20_000)]).to_lowercase();
     if head.contains("linecnt") && head.contains("accx_mg") {
@@ -142,7 +160,7 @@ pub fn sniff(name: &str, bytes: &[u8]) -> bool {
 
 /// Read an acceleration file into one set per individual.
 pub fn read(name: &str, bytes: &[u8], opt: &ReadOptions) -> Result<Vec<AccSet>, String> {
-    let unz = gunzip(bytes, usize::MAX);
+    let unz = gunzip(bytes, MAX_ACC_BYTES, true)?;
     let bytes = unz.as_deref().unwrap_or(bytes);
     let text = String::from_utf8_lossy(bytes);
     let lower_head = text[..text.len().min(20_000)].to_lowercase();
@@ -275,20 +293,24 @@ fn read_eobs(t: &Table, c_raw: usize, opt: &ReadOptions) -> Result<Vec<AccSet>, 
         }
         let axes: Vec<usize> = {
             let a = t.get(row, c_axes).to_uppercase();
-            let v: Vec<usize> = a
-                .chars()
-                .filter_map(|ch| match ch {
-                    'X' => Some(0),
-                    'Y' => Some(1),
-                    'Z' => Some(2),
-                    _ => None,
-                })
-                .collect();
+            let mut v = Vec::new();
+            for ch in a.chars() {
+                let idx = match ch {
+                    'X' => 0,
+                    'Y' => 1,
+                    'Z' => 2,
+                    _ => continue,
+                };
+                if !v.contains(&idx) {
+                    v.push(idx);
+                }
+            }
             if v.is_empty() { vec![0, 1, 2] } else { v }
         };
-        let raw: Vec<f64> = row[c_raw]
+        let raw: Vec<f64> = t
+            .get(row, Some(c_raw))
             .split_whitespace()
-            .filter_map(|s| s.parse::<f64>().ok())
+            .filter_map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()))
             .collect();
         if raw.len() < 4 * axes.len() {
             continue;
@@ -473,7 +495,11 @@ fn read_per_sample(t: &Table, opt: &ReadOptions) -> Result<Vec<AccSet>, String> 
             .collect();
         let med = median(&mut mags.clone());
         let mean0 = v.iter().map(|x| x.1[0]).sum::<f64>() / v.len() as f64;
-        let (off, scale, unit) = if raw_counts || (mean0 > 1500.0 && mean0 < 2600.0) {
+        let all_counts = v.iter().all(|(_, a)| {
+            a.iter()
+                .all(|&x| (0.0..=4095.0).contains(&x) && x.fract() == 0.0)
+        });
+        let (off, scale, unit) = if raw_counts || (all_counts && mean0 > 1500.0 && mean0 < 2600.0) {
             (2048.0, opt.eobs_slope.unwrap_or(1.0 / 512.0), "counts → g")
         } else if med > 200.0 {
             (0.0, 0.001, "mg → g")
@@ -553,7 +579,7 @@ fn read_fleatag(name: &str, text: &str, opt: &ReadOptions) -> Result<AccSet, Str
                 id = v.to_uppercase();
             }
             if k == "AccHz" {
-                hz = v.parse::<f32>().ok();
+                hz = v.parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0);
             }
             if !k.is_empty() && !v.is_empty() && notes.len() < 12 {
                 notes.push((k.to_string(), v.to_string()));
@@ -580,7 +606,11 @@ fn read_fleatag(name: &str, text: &str, opt: &ReadOptions) -> Result<AccSet, Str
             break;
         }
         let f: Vec<&str> = l.split([',', ';', '\t']).map(str::trim).collect();
-        let num = |c: usize| f.get(c).and_then(|s| s.parse::<f64>().ok());
+        let num = |c: usize| {
+            f.get(c)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
         let (Some(t), Some(b), Some(x), Some(y), Some(z)) =
             (num(ct), num(cb), num(cx), num(cy), num(cz))
         else {
@@ -952,7 +982,12 @@ pub fn features(b: &Burst, p: &Params) -> Features {
     }
     let tr = c[0][0] + c[1][1] + c[2][2];
     if tr > 0.0 {
-        let mut v = [1.0, 0.7, 0.3];
+        // Seed along the highest-variance axis + small mix so the seed is never orthogonal to PC1.
+        let best_axis = (0..3)
+            .max_by(|&a, &b| c[a][a].total_cmp(&c[b][b]))
+            .unwrap_or(0);
+        let mut v = [0.1, 0.07, 0.03];
+        v[best_axis] = 1.0;
         let mut lam = 0.0;
         for _ in 0..60 {
             let w: [f64; 3] =
@@ -976,34 +1011,44 @@ pub fn features(b: &Burst, p: &Params) -> Features {
             .filter(|&k| fr[k] >= lo && fr[k] <= hi)
             .collect();
         if let Some(&i0) = in_band.iter().max_by(|&&a, &&b| tot[a].total_cmp(&tot[b])) {
-            // parabolic refinement of the peak
+            // parabolic refinement of the peak (only when i0 is a true local maximum)
             let mut f0 = fr[i0];
             if i0 > 0 && i0 + 1 < tot.len() {
                 let (y0, y1, y2) = (tot[i0 - 1], tot[i0], tot[i0 + 1]);
                 let den = y0 - 2.0 * y1 + y2;
-                if den.abs() > 0.0 {
+                if den < 0.0 && y1 >= y0 && y1 >= y2 {
                     let dx = (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5);
                     f0 += dx * (fr[1] - fr[0]);
                 }
             }
             let bin = fr[1] - fr[0];
             let near_w = (1.0f64).max(2.0 * bin);
-            let pow_near = |fc: f64| -> f64 {
-                (0..fr.len())
-                    .filter(|&k| (fr[k] - fc).abs() <= near_w)
-                    .map(|k| tot[k])
-                    .sum()
+            let pow_near = |fc: f64, band_only: bool| -> f64 {
+                if band_only {
+                    in_band
+                        .iter()
+                        .copied()
+                        .filter(|&k| (fr[k] - fc).abs() <= near_w)
+                        .map(|k| tot[k])
+                        .sum()
+                } else {
+                    (0..fr.len())
+                        .filter(|&k| (fr[k] - fc).abs() <= near_w)
+                        .map(|k| tot[k])
+                        .sum()
+                }
             };
             let band_pow: f64 = in_band.iter().map(|&k| tot[k]).sum();
-            let p0 = pow_near(fr[i0]);
+            let p0_band = pow_near(fr[i0], true);
+            let p0 = pow_near(fr[i0], false);
             f.wbf_hz = Some(f0 as f32);
             f.peak_frac = if band_pow > 0.0 {
-                (p0 / band_pow).min(1.0) as f32
+                (p0_band / band_pow).min(1.0) as f32
             } else {
                 0.0
             };
             if 2.0 * fr[i0] + near_w < nyq {
-                let p2 = pow_near(2.0 * fr[i0]);
+                let p2 = pow_near(2.0 * fr[i0], false);
                 if p0 > 0.0 && p2 > 0.0 {
                     f.harm_ratio = Some((p2 / p0).log10() as f32);
                 }
@@ -1110,8 +1155,13 @@ pub fn cluster(feats: &[&Features], k: usize) -> Vec<usize> {
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
     // fit on at most 20 000 bursts (evenly spaced), then label all
-    let stride = n.div_ceil(20_000).max(1);
-    let fit: Vec<[f64; 8]> = x.iter().step_by(stride).copied().collect();
+    let fit: Vec<[f64; 8]> = if n > 20_000 {
+        (0..20_000)
+            .map(|i| x[(i as u64 * (n - 1) as u64 / 19_999) as usize])
+            .collect()
+    } else {
+        x.clone()
+    };
     let all = x;
     let x = fit;
     let n = x.len();

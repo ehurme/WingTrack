@@ -112,17 +112,23 @@ pub fn tile_bbox(t: Tile) -> (f64, f64, f64, f64) {
 pub fn corridor_tiles(tracks: &[Track], buffer_m: f64) -> Vec<Tile> {
     let mut set: HashSet<Tile> = HashSet::new();
     let dlat = buffer_m / 111_320.0;
+    let (lat_min_t, lat_max_t) = (tile_of(-89.99, 0.0).0, tile_of(89.99, 0.0).0);
+    let (lon_min_t, lon_max_t) = (tile_of(0.0, -179.99).1, tile_of(0.0, 179.99).1);
     for tr in tracks.iter().filter(|t| t.visible) {
         let mut add = |lat: f64, lon: f64| {
             let dlon = dlat / lat.to_radians().cos().max(0.05);
-            for (a, b) in [
-                (-dlat, -dlon),
-                (-dlat, dlon),
-                (dlat, -dlon),
-                (dlat, dlon),
-                (0.0, 0.0),
-            ] {
-                set.insert(tile_of(lat + a, lon + b));
+            let t0 = tile_of(
+                (lat - dlat).clamp(-89.99, 89.99),
+                (lon - dlon).clamp(-179.99, 179.99),
+            );
+            let t1 = tile_of(
+                (lat + dlat).clamp(-89.99, 89.99),
+                (lon + dlon).clamp(-179.99, 179.99),
+            );
+            for ti in t0.0.max(lat_min_t)..=t1.0.min(lat_max_t) {
+                for tj in t0.1.max(lon_min_t)..=t1.1.min(lon_max_t) {
+                    set.insert((ti, tj));
+                }
             }
         };
         for (i, f) in tr.fixes.iter().enumerate() {
@@ -211,16 +217,22 @@ fn parse_power(s: &str) -> Option<f32> {
         (s.as_str(), 1.0)
     };
     let v: f32 = num.trim().parse().ok()?;
-    Some(v * mult)
+    let kw = v * mult;
+    (kw.is_finite() && kw >= 0.0).then_some(kw)
 }
 
 /// Parse an Overpass JSON response.
 pub fn parse_overpass(body: &str) -> Result<Vec<Structure>, String> {
     let j: serde_json::Value = serde_json::from_str(body).map_err(|_| overpass_error(body))?;
-    if let Some(r) = j.get("remark").and_then(|r| r.as_str())
-        && (r.contains("error") || r.contains("timed out"))
-    {
-        return Err(format!("Overpass: {r}"));
+    if let Some(r) = j.get("remark").and_then(|r| r.as_str()) {
+        let rl = r.to_ascii_lowercase();
+        if rl.contains("error")
+            || rl.contains("timed out")
+            || rl.contains("out of memory")
+            || rl.contains("abort")
+        {
+            return Err(format!("Overpass: {r}"));
+        }
     }
     let els = j
         .get("elements")
@@ -240,6 +252,9 @@ pub fn parse_overpass(body: &str) -> Result<Vec<Structure>, String> {
         let (Some(lat), Some(lon)) = (lat, lon) else {
             continue;
         };
+        if !(lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0) {
+            continue;
+        }
         let tag = |k: &str| {
             e.get("tags")
                 .and_then(|t| t.get(k))
@@ -381,7 +396,7 @@ pub fn from_table(t: &Table) -> Result<Vec<Structure>, String> {
         let id = t.get(row, c_id).trim();
         out.push(Structure {
             id: if id.is_empty() {
-                format!("csv:{i}")
+                format!("csv:{}:{i}", t.name)
             } else {
                 id.to_string()
             },
@@ -455,7 +470,7 @@ impl StructureStore {
     }
 
     /// Indices of structures whose index cell intersects the box.
-    fn candidates(&self, s: f64, w: f64, n: f64, e: f64) -> impl Iterator<Item = usize> + '_ {
+    pub fn candidates(&self, s: f64, w: f64, n: f64, e: f64) -> impl Iterator<Item = usize> + '_ {
         let (a, b) = idx_key(s, w);
         let (c, d) = idx_key(n, e);
         (a..=c).flat_map(move |i| {
@@ -552,86 +567,97 @@ pub fn analyse(tracks: &[Track], store: &StructureStore, p: &Params) -> Analysis
         for fi in 1..tr.fixes.len() {
             let (a, b) = (&tr.fixes[fi - 1], &tr.fixes[fi]);
             let lat0 = (a.lat + b.lat) / 2.0;
-            let mx = 111_320.0 * lat0.to_radians().cos();
+            let mx = 111_320.0 * lat0.to_radians().cos().abs().max(1e-3);
             let my = 110_574.0;
-            let (bx, by) = ((b.lon - a.lon) * mx, (b.lat - a.lat) * my);
+            let dlon_ab = ((b.lon - a.lon + 540.0).rem_euclid(360.0)) - 180.0;
+            let (bx, by) = (dlon_ab * mx, (b.lat - a.lat) * my);
             let pad_lat = search / my;
-            let pad_lon = search / mx.max(1.0);
+            let pad_lon = search / mx;
             let (s, n) = (a.lat.min(b.lat) - pad_lat, a.lat.max(b.lat) + pad_lat);
-            let (w, e) = (a.lon.min(b.lon) - pad_lon, a.lon.max(b.lon) + pad_lon);
+            let crosses_dateline = (b.lon - a.lon).abs() > 180.0;
+            let lon_ranges: Vec<(f64, f64)> = if crosses_dateline {
+                let lo = a.lon.min(b.lon);
+                let hi = a.lon.max(b.lon);
+                vec![(-180.0, lo + pad_lon), (hi - pad_lon, 180.0)]
+            } else {
+                vec![(a.lon.min(b.lon) - pad_lon, a.lon.max(b.lon) + pad_lon)]
+            };
             let (mut nt, mut no, mut nearest) = (0u32, 0u32, None::<f32>);
-            for si in store.candidates(s, w, n, e) {
-                let st = &store.items[si];
-                if !p.counts(st) {
-                    continue;
-                }
-                let (d, frac) = seg_dist((st.lon - a.lon) * mx, (st.lat - a.lat) * my, bx, by);
-                if st.kind == Kind::WindTurbine && d <= search {
-                    nearest = Some(nearest.map_or(d as f32, |x| x.min(d as f32)));
-                }
-                if d > r {
-                    continue;
-                }
-                if st.kind == Kind::WindTurbine {
-                    nt += 1;
-                } else {
-                    no += 1;
-                }
-                let t = a.t + ((b.t - a.t) as f64 * frac).round() as i64;
-                let lerp = |x: Option<f32>, y: Option<f32>| match (x, y) {
-                    (Some(x), Some(y)) => Some(x + (y - x) * frac as f32),
-                    (x, y) => {
-                        if frac < 0.5 {
-                            x.or(y)
-                        } else {
-                            y.or(x)
+            for &(w, e) in &lon_ranges {
+                for si in store.candidates(s, w, n, e) {
+                    let st = &store.items[si];
+                    if !p.counts(st) {
+                        continue;
+                    }
+                    let dlon_st = ((st.lon - a.lon + 540.0).rem_euclid(360.0)) - 180.0;
+                    let (d, frac) = seg_dist(dlon_st * mx, (st.lat - a.lat) * my, bx, by);
+                    if st.kind == Kind::WindTurbine && d <= search {
+                        nearest = Some(nearest.map_or(d as f32, |x| x.min(d as f32)));
+                    }
+                    if d > r {
+                        continue;
+                    }
+                    if st.kind == Kind::WindTurbine {
+                        nt += 1;
+                    } else {
+                        no += 1;
+                    }
+                    let t = a.t + ((b.t - a.t) as f64 * frac).round() as i64;
+                    let lerp = |x: Option<f32>, y: Option<f32>| match (x, y) {
+                        (Some(x), Some(y)) => Some(x + (y - x) * frac as f32),
+                        (x, y) => {
+                            if frac < 0.5 {
+                                x.or(y)
+                            } else {
+                                y.or(x)
+                            }
                         }
-                    }
-                };
-                let alt = lerp(a.best_alt(), b.best_alt());
-                let p_tag = lerp(a.pressure_hpa, b.pressure_hpa);
-                let p_sfc = lerp(
-                    a.weather.surface_pressure_hpa,
-                    b.weather.surface_pressure_hpa,
-                );
-                let agl = match (p_tag, p_sfc) {
-                    (Some(pt), Some(ps)) => {
-                        Some(crate::geo::pressure_to_altitude_m(pt as f64, ps as f64) as f32)
-                    }
-                    _ => None,
-                };
-                let in_zone = (st.kind == Kind::WindTurbine)
-                    .then(|| {
-                        let (hub, rotor, _, _) = st.dims();
-                        agl.map(|h| h >= hub - rotor / 2.0 && h <= hub + rotor / 2.0)
-                    })
-                    .flatten();
-                let enc = Encounter {
-                    track: ti,
-                    structure: si,
-                    min_dist_m: d as f32,
-                    t,
-                    fix: fi,
-                    n_steps: 1,
-                    step_hours: (b.t - a.t) as f32 / 3600.0,
-                    loc_error_m: match (a.error_m, b.error_m) {
-                        (Some(x), Some(y)) => Some(x.max(y)),
-                        (x, y) => x.or(y),
-                    },
-                    alt_msl_m: alt,
-                    alt_agl_m: agl,
-                    in_rotor_zone: in_zone,
-                };
-                match best.get_mut(&si) {
-                    Some(e) => {
-                        let n = e.n_steps + 1;
-                        if enc.min_dist_m < e.min_dist_m {
-                            *e = enc;
+                    };
+                    let alt = lerp(a.best_alt(), b.best_alt());
+                    let p_tag = lerp(a.pressure_hpa, b.pressure_hpa);
+                    let p_sfc = lerp(
+                        a.weather.surface_pressure_hpa,
+                        b.weather.surface_pressure_hpa,
+                    );
+                    let agl = match (p_tag, p_sfc) {
+                        (Some(pt), Some(ps)) => {
+                            Some(crate::geo::pressure_to_altitude_m(pt as f64, ps as f64) as f32)
                         }
-                        e.n_steps = n;
-                    }
-                    None => {
-                        best.insert(si, enc);
+                        _ => None,
+                    };
+                    let in_zone = (st.kind == Kind::WindTurbine)
+                        .then(|| {
+                            let (hub, rotor, _, _) = st.dims();
+                            agl.map(|h| h >= hub - rotor / 2.0 && h <= hub + rotor / 2.0)
+                        })
+                        .flatten();
+                    let enc = Encounter {
+                        track: ti,
+                        structure: si,
+                        min_dist_m: d as f32,
+                        t,
+                        fix: fi,
+                        n_steps: 1,
+                        step_hours: (b.t - a.t) as f32 / 3600.0,
+                        loc_error_m: match (a.error_m, b.error_m) {
+                            (Some(x), Some(y)) => Some(x.max(y)),
+                            (x, y) => x.or(y),
+                        },
+                        alt_msl_m: alt,
+                        alt_agl_m: agl,
+                        in_rotor_zone: in_zone,
+                    };
+                    match best.get_mut(&si) {
+                        Some(e) => {
+                            let n = e.n_steps + 1;
+                            if enc.min_dist_m < e.min_dist_m {
+                                *e = enc;
+                            }
+                            e.n_steps = n;
+                        }
+                        None => {
+                            best.insert(si, enc);
+                        }
                     }
                 }
             }

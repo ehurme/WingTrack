@@ -72,7 +72,8 @@ impl Firmware for CttGps {
     }
     fn detect(&self, t: &Table) -> f32 {
         let has_pos = t.has(&["lat", "latitude"]) && t.has(&["lng", "lon", "long", "longitude"]);
-        if !has_pos {
+        let has_time = t.has(CTT_TIME) || t.has(&["utc_date", "date", "gps_date"]);
+        if !has_pos || !has_time {
             return 0.0;
         }
         match ctt_markers(t) {
@@ -106,6 +107,7 @@ impl Firmware for CttGps {
         if c_time.is_none() && c_date.is_none() {
             return Err(format!("{}: no CTT time column found", t.name));
         }
+        let wcols = WeatherCols::new(t);
         let fallback = file_stem(&t.name);
         let mut b = TrackBuilder::new("CTT GPS");
         let mut out = ParseOutput::default();
@@ -128,7 +130,7 @@ impl Firmware for CttGps {
                 no_fix += 1;
                 continue;
             };
-            if la == 0.0 && lo == 0.0 {
+            if (la == 0.0 && lo == 0.0) || la.abs() > 90.0 || lo.abs() > 180.0 {
                 no_fix += 1;
                 continue;
             }
@@ -161,7 +163,7 @@ impl Firmware for CttGps {
             if let Some(bv) = t.num(row, c_batt) {
                 f.extra.push(("battery".into(), format!("{bv}")));
             }
-            import_weather(t, row, &mut f);
+            wcols.apply(t, row, &mut f);
             tr.fixes.push(f);
         }
         if no_fix + bad > 0 {
@@ -294,7 +296,14 @@ impl Firmware for CttDetections {
             let n = dets.len();
             merged += n - 1;
             let lat = dets.iter().map(|d| d.lat).sum::<f64>() / n as f64;
-            let lon = dets.iter().map(|d| d.lon).sum::<f64>() / n as f64;
+            // Circular mean of longitude so antimeridian receivers average cleanly.
+            let (sl, cl) = dets.iter().fold((0.0, 0.0), |a, d| {
+                (
+                    a.0 + d.lon.to_radians().sin(),
+                    a.1 + d.lon.to_radians().cos(),
+                )
+            });
+            let lon = sl.atan2(cl).to_degrees();
             let mut f = Fix::new(ts, lat, lon, LocationSource::Bluetooth);
             let confs: Vec<f64> = dets
                 .iter()

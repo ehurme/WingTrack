@@ -339,6 +339,10 @@ impl Track {
                 f.dt_s = None;
                 f.ground_speed_ms = f.reported_speed_ms;
                 f.bearing_deg = f.reported_heading;
+                f.step_significant = false;
+                f.weather.seg_wind_support = None;
+                f.weather.seg_crosswind = None;
+                f.weather.seg_hours = None;
                 continue;
             }
             let (a, b) = {
@@ -354,9 +358,9 @@ impl Track {
             } else {
                 None
             });
-            b.bearing_deg = b.reported_heading.or(Some(crate::geo::bearing_deg(
-                a.lat, a.lon, b.lat, b.lon,
-            ) as f32));
+            b.bearing_deg = b.reported_heading.or_else(|| {
+                (d > 1e-3).then(|| crate::geo::bearing_deg(a.lat, a.lon, b.lat, b.lon) as f32)
+            });
             let err = a.error_m.unwrap_or(0.0) + b.error_m.unwrap_or(0.0);
             b.step_significant = (d as f32) > err.max(1.0);
         }
@@ -365,7 +369,7 @@ impl Track {
     /// Interpolated position at time `t` (None outside the track's time range).
     pub fn position_at(&self, t: f64) -> Option<(f64, f64, usize)> {
         let fx = &self.fixes;
-        if fx.is_empty() || t < fx[0].t as f64 || t > fx[fx.len() - 1].t as f64 {
+        if !t.is_finite() || fx.is_empty() || t < fx[0].t as f64 || t > fx[fx.len() - 1].t as f64 {
             return None;
         }
         let idx = fx.partition_point(|f| (f.t as f64) <= t);

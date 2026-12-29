@@ -38,10 +38,12 @@ const NANOFOX_BIN_MIN: i64 = 36;
 
 fn is_wildcloud(t: &Table) -> bool {
     let has_time = t.has(&["time_utc", "timestamp_utc"]);
-    let has_wc_cols = t.has(&["position", "radius_m_source_status", "radius_m"])
+    let has_pos = t.has(&["position"])
+        || (t.has(&["latitude", "lat"]) && t.has(&["longitude", "lon", "long"]));
+    let has_wc_cols = t.has(&["position", "radius_m_source_status"])
         || t.has_prefix("base_stations")
         || t.has(&["raw_data"]);
-    has_time && has_wc_cols
+    has_time && has_pos && has_wc_cols
 }
 
 fn bins(t: &Table, prefix: &str) -> Vec<(usize, i64)> {
@@ -165,6 +167,7 @@ impl Firmware for Wildcloud {
         let c_24_tmin = t.col_prefix("24h_min_temp");
         let c_24_tmax = t.col_prefix("24h_max_temp");
         let c_24_pmin = t.col_prefix("24h_min_pressure");
+        let wcols = WeatherCols::new(t);
 
         for row in &t.rows {
             let Some(ts) = parse_time(t.get(row, Some(c_time))) else {
@@ -298,7 +301,7 @@ impl Firmware for Wildcloud {
                 if let Some(r) = max_rssi(t.get(row, c_bs)) {
                     f.extra.push(("max_rssi".into(), format!("{r}")));
                 }
-                import_weather(t, row, &mut f);
+                wcols.apply(t, row, &mut f);
                 tr.fixes.push(f);
             }
         }
@@ -306,6 +309,9 @@ impl Firmware for Wildcloud {
         let mut tracks = b.finish();
         for tr in &mut tracks {
             tr.fixes.sort_by_key(|f| f.t);
+            tr.fixes.dedup_by(|a, b| {
+                a.t == b.t && (a.lat - b.lat).abs() < 1e-9 && (a.lon - b.lon).abs() < 1e-9
+            });
             if self.v == WildcloudVariant::TinyFox {
                 // Cumulative total → VeDBA accumulated since the previous message.
                 let mut prev: Option<f32> = None;
