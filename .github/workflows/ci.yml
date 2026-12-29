@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
   # weekly rebuild: refreshes the IBTrACS cyclone files served with the web app
@@ -33,13 +34,31 @@ jobs:
     needs: test
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            asset: wingtrack-linux-x86_64
+          - os: macos-latest
+            asset: wingtrack-macos-arm64
+          - os: windows-latest
+            asset: wingtrack-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
+      - name: Package binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          tar -czf "release-assets/${{ matrix.asset }}.tar.gz" -C target/release wingtrack
+      - name: Package binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Compress-Archive -Path target/release/wingtrack.exe -DestinationPath "release-assets/${{ matrix.asset }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: wingtrack-${{ matrix.os }}
@@ -47,6 +66,10 @@ jobs:
             target/release/wingtrack
             target/release/wingtrack.exe
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset }}
+          path: release-assets/*
 
   web:
     needs: test
@@ -82,3 +105,25 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "WingTrack ${GITHUB_REF_NAME}" \
+            --notes "Web app: https://ehurme.github.io/WingTrack/" \
+            --generate-notes

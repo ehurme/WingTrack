@@ -1,12 +1,15 @@
 # WingTrack
 
 An interactive animal flight tracker written in Rust — in the spirit of
-[BirdTracker](https://dp-00.github.io/BirdTracker/), but built for**Sigfox tags (TinyFox, NanoFox, uWasp)**. It overlays
+[BirdTracker](https://dp-00.github.io/BirdTracker/), but built for **Sigfox tags (TinyFox, NanoFox, uWasp)**. It overlays
 **daily satellite imagery** and annotates every fix with **ERA5 wind and weather**, including
 wind support along each step — the number that matters for Sigfox fixes taken hours apart at the roost.
 
+**Web app (no install needed):** <https://ehurme.github.io/WingTrack/>
+**Desktop binaries (Linux / macOS / Windows):** [GitHub Releases](https://github.com/ehurme/WingTrack/releases)
+
 Runs as a native desktop app (Linux / macOS / Windows) and, from the same code, in the browser
-(WebAssembly, deployable to GitHub Pages).
+(WebAssembly, hosted on GitHub Pages).
 
 ![WingTrack with the demo data](assets/screenshot.png)
 
@@ -232,7 +235,11 @@ basemap, daily satellite imagery and real ERA5 data load from the services below
 
 ## Installation and running
 
-You need Rust (1.95 or newer) and Git. Everything else is downloaded automatically the first time you build.
+**Fastest way:** use the live web app at <https://ehurme.github.io/WingTrack/> (everything runs locally in your
+browser; your CSV files are never uploaded), or download a prebuilt desktop binary for Windows, macOS or Linux
+from [GitHub Releases](https://github.com/ehurme/WingTrack/releases).
+
+To build from source, you need Rust (1.95 or newer) and Git. Everything else is downloaded automatically the first time you build.
 
 ### 1. Install Rust
 
@@ -298,7 +305,8 @@ To start with the simulated demo files already loaded:
 
 The compiled program is saved as `target/release/wingtrack` (`wingtrack.exe` on Windows); you can run that
 file directly next time without `cargo`. Ready-made builds for Windows, macOS and Linux can also be downloaded
-from the latest run on the repository's **Actions** tab (artifacts `wingtrack-<os>`).
+from [GitHub Releases](https://github.com/ehurme/WingTrack/releases) (or from the latest run on the repository's
+**Actions** tab).
 
 ### 4. Using it
 
@@ -342,15 +350,16 @@ cargo test --lib      # parsers, weather batching/annotation, geodesy, export ro
 
 ### Continuous integration
 
-Pushing to `main` on GitHub runs `.github/workflows/ci.yml`: tests + clippy, desktop builds for
-Linux/macOS/Windows (downloadable artifacts), and a web build deployed to GitHub Pages
-(enable *Settings → Pages → Source: GitHub Actions*).
+Pushing to `main` on GitHub runs `.github/workflows/ci.yml`: formatting, tests + clippy (native & WASM), desktop
+builds for Linux/macOS/Windows, and a web build deployed to GitHub Pages
+(enable *Settings → Pages → Source: GitHub Actions*). Pushing a `v*` tag (e.g. `v0.1.0`) also publishes a
+GitHub Release with packaged desktop binaries attached.
 
 ## ERA5 wind cube for the 3D view
 
 ```bash
 pip install xarray pandas numpy cfgrib netCDF4
-python tools/era5_wind_cube.py --era5-dir //10.0.16.7/grpdechmann/Postdoc-EdwardHurme/EnvData \
+python tools/era5_wind_cube.py --era5-dir /path/to/EnvData \
     --tracks wingtrack_annotated.csv --step 0.5 --out my_cube.csv.gz
 ```
 
