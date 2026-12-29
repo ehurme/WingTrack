@@ -59,7 +59,7 @@ pub fn save(name: &str, value: &str) {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&p)
+            .open(p)
         {
             let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
             let _ = f.write_all(value.as_bytes());

@@ -104,7 +104,7 @@ fn signal(tr: &Track, p: &Params) -> Option<(Vec<Row>, &'static str)> {
             let mut rows = vec![(tot[0].0, false)];
             for w in tot.windows(2) {
                 let (dt_h, d) = ((w[1].0 - w[0].0) as f64 / 3600.0, w[1].1 - w[0].1);
-                let rate = (dt_h > 0.0 && d >= 0.0).then(|| d / dt_h);
+                let rate = (dt_h > 0.0 && d >= 0.0).then_some(d / dt_h);
                 let active = rate.is_some_and(|r| {
                     r <= p.tinyfox_max_rate as f64 && r > p.tinyfox_rate_threshold as f64
                 });
